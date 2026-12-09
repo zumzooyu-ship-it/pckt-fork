@@ -50,4 +50,17 @@ class Categorizer {
   }
 
   int? get transferId => _id('Transfers');
+
+  /// Best-effort suggestion from learned rules and keyword matches only (returns
+  /// null instead of falling back to "Other" when uncertain).
+  int? suggest(String merchant, {required bool income}) {
+    final clean = merchant.trim().toLowerCase();
+    if (clean.isEmpty) return null;
+    final learned = _rules[clean];
+    if (learned != null) return learned;
+    for (final (re, name, isInc) in _keywords) {
+      if (isInc == income && re.hasMatch(clean)) return _id(name);
+    }
+    return null;
+  }
 }

@@ -109,7 +109,10 @@ class DedupEngine {
       if (dt <= const Duration(minutes: 30)) {
         s += 0.3;
       } else if (dt <= const Duration(hours: 3)) {
-        s += 0.15;
+        s += 0.2;
+      } else if (dt <= const Duration(hours: 24) && t.accountHint != null && c.accountHint != null && _sameAccount(t.accountHint!, c.accountHint!)) {
+        // Same bank account + same amount + same day across CSV/manual import & SMS
+        s += 0.25;
       }
     }
 
@@ -125,7 +128,7 @@ class DedupEngine {
     return (x.length >= 10 && y.contains(x)) || (y.length >= 10 && x.contains(y));
   }
 
-  static const _channels = {'sms', 'email'};
+  static const _channels = {'sms', 'email', 'manual'};
   static String _channel(String key) => key.split(':').first;
 
   static bool _crossChannel(String sourceKey, Set<String> existing) {

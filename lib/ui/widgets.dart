@@ -83,11 +83,12 @@ String txnTitle(Transaction t) =>
     t.merchant ?? t.counterparty ?? (t.direction == TxnDirection.credit ? 'Money received' : 'Payment');
 
 class TransactionTile extends StatelessWidget {
-  const TransactionTile({super.key, required this.view, this.onTap, this.showDate = false});
+  const TransactionTile({super.key, required this.view, this.onTap, this.showDate = false, this.billLabel});
 
   final TxnView view;
   final VoidCallback? onTap;
   final bool showDate;
+  final String? billLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -122,6 +123,14 @@ class TransactionTile extends StatelessWidget {
                           style: context.text.titleMedium,
                         ),
                       ),
+                      if (t.linkedMinor > 0 && !t.isTransfer) ...[
+                        const SizedBox(width: 6),
+                        const Icon(PhosphorIconsFill.handCoins, size: 15, color: Palette.mint),
+                      ],
+                      if (t.note != null && t.note!.isNotEmpty) ...[
+                        const SizedBox(width: 6),
+                        Icon(PhosphorIconsRegular.notePencil, size: 14, color: context.colors.onSurfaceVariant),
+                      ],
                       if (t.status == TxnStatus.needsReview) ...[
                         const SizedBox(width: 6),
                         const Icon(PhosphorIconsFill.warningCircle, size: 15, color: Palette.amber),
@@ -129,12 +138,55 @@ class TransactionTile extends StatelessWidget {
                     ],
                   ),
                   const SizedBox(height: 2),
-                  Text(
-                    subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: context.text.bodySmall?.copyWith(color: context.colors.onSurfaceVariant),
+                  Row(
+                    children: [
+                      if (view.account != null) ...[
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(color: Color(view.account!.color), shape: BoxShape.circle),
+                        ),
+                        const SizedBox(width: 5),
+                      ],
+                      Expanded(
+                        child: Text(
+                          subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: context.text.bodySmall?.copyWith(color: context.colors.onSurfaceVariant),
+                        ),
+                      ),
+                    ],
                   ),
+                  if (billLabel != null) ...[
+                    const SizedBox(height: 4),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: Palette.violet.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: Palette.violet.withValues(alpha: 0.35), width: 0.8),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(PhosphorIconsBold.repeat, size: 11, color: Palette.violet),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              billLabel!,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: context.text.labelSmall?.copyWith(
+                                color: Palette.violet,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -154,6 +206,24 @@ class TransactionTile extends StatelessWidget {
                     fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
+                if (t.linkedMinor > 0 && !t.isTransfer)
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(PhosphorIconsFill.handCoins, size: 12, color: Palette.mint),
+                      const SizedBox(width: 3),
+                      Text(
+                        credit
+                            ? 'repayment ${money(t.linkedMinor, currency: t.currency)}'
+                            : 'your share ${money((t.amountMinor - t.linkedMinor).clamp(0, t.amountMinor), currency: t.currency)}',
+                        style: context.text.labelSmall?.copyWith(
+                          color: Palette.mint,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ),
                 if (t.isForeign) ForeignAmountNote(txn: t),
               ],
             ),
@@ -280,3 +350,64 @@ String modeLabel(PaymentMode m) => switch (m) {
   PaymentMode.cash => 'Cash',
   PaymentMode.other => 'Bank',
 };
+
+/// Opens a bottom sheet to jump directly to any month and year up to the current month.
+Future<DateTime?> showMonthYearPickerSheet(BuildContext context, DateTime selected) {
+  final now = DateTime.now();
+  var year = selected.year;
+  return showModalBottomSheet<DateTime>(
+    context: context,
+    useSafeArea: true,
+    builder: (c) => StatefulBuilder(
+      builder: (c, setState) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Text('Jump to month', style: c.text.titleLarge),
+                const Spacer(),
+                IconButton(
+                  tooltip: 'Previous year',
+                  onPressed: year <= 2018 ? null : () => setState(() => year--),
+                  icon: const Icon(PhosphorIconsBold.caretLeft, size: 18),
+                ),
+                Text('$year', style: c.text.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                IconButton(
+                  tooltip: 'Next year',
+                  onPressed: year >= now.year ? null : () => setState(() => year++),
+                  icon: const Icon(PhosphorIconsBold.caretRight, size: 18),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            GridView.count(
+              crossAxisCount: 4,
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              mainAxisSpacing: 8,
+              crossAxisSpacing: 8,
+              childAspectRatio: 2.1,
+              children: [
+                for (var m = 1; m <= 12; m++)
+                  Builder(
+                    builder: (_) {
+                      final d = DateTime(year, m);
+                      final future = year > now.year || (year == now.year && m > now.month);
+                      final isSel = year == selected.year && m == selected.month;
+                      return ChoiceChip(
+                        label: SizedBox(width: double.infinity, child: Text(monthShort(d), textAlign: TextAlign.center)),
+                        selected: isSel,
+                        onSelected: future ? null : (_) => Navigator.pop(c, d),
+                      );
+                    },
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}

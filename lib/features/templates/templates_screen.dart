@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import 'package:drift/drift.dart' show Value;
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -10,6 +13,9 @@ import '../../data/db/database.dart';
 import '../../data/db/extras.dart';
 import '../../ingestion/parser/text_utils.dart';
 import '../../ingestion/templates/template_engine.dart';
+import '../../ingestion/templates/template_io.dart';
+import '../settings/data_section.dart' show deliverFile, fileStamp;
+import 'regex_rule_screen.dart';
 import '../../providers.dart';
 import '../../providers_extra.dart';
 import '../../ui/widgets.dart';
@@ -42,17 +48,95 @@ final missedMessagesProvider = StreamProvider<List<RawMessage>>((ref) {
 Future<void> openTemplateEditor(BuildContext context, {RawMessage? message, ParserTemplate? existing}) =>
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        fullscreenDialog: true,
-        builder: (_) => TemplateEditorScreen(
-          sender: existing?.sampleSender ?? message?.sender,
-          body: existing?.sampleBody ?? message?.body,
-          existing: existing,
-        ),
+        builder: (_) => (existing != null && (TemplateSpec.decode(existing.specJson)?.isRegex ?? false))
+            ? RegexRuleScreen(existing: existing)
+            : TemplateEditorScreen(
+                sender: existing?.sampleSender ?? message?.sender,
+                body: existing?.sampleBody ?? message?.body,
+                existing: existing,
+                sourceMessage: message,
+              ),
       ),
     );
 
 class TemplatesScreen extends ConsumerWidget {
   const TemplatesScreen({super.key});
+
+  Future<void> _menu(BuildContext context, WidgetRef ref, String action, List<ParserTemplate> templates) async {
+    final messenger = ScaffoldMessenger.of(context);
+    switch (action) {
+      case 'regex':
+        await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const RegexRuleScreen()));
+      case 'export':
+        await deliverFile(
+          context,
+          'pckt-message-rules-${fileStamp()}.json',
+          utf8.encode(TemplateIo.exportJson(templates)),
+          'application/json',
+        );
+      case 'file':
+        final picked = await FilePicker.pickFile(dialogTitle: 'Choose a rules file (JSON)');
+        if (picked == null) return;
+        final bytes = await picked.readAsBytes();
+        if (!context.mounted) return;
+        await _import(context, ref, utf8.decode(bytes, allowMalformed: true), messenger);
+      case 'paste':
+        final ctrl = TextEditingController();
+        final text = await showDialog<String>(
+          context: context,
+          builder: (c) => AlertDialog(
+            title: const Text('Paste rules'),
+            content: TextField(
+              controller: ctrl,
+              minLines: 5,
+              maxLines: 10,
+              autocorrect: false,
+              decoration: const InputDecoration(hintText: 'Paste the JSON of the rules here'),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+              FilledButton(onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('Import')),
+            ],
+          ),
+        );
+        ctrl.dispose();
+        if (text == null || text.trim().isEmpty || !context.mounted) return;
+        await _import(context, ref, text, messenger);
+    }
+  }
+
+  Future<void> _import(BuildContext context, WidgetRef ref, String text, ScaffoldMessengerState messenger) async {
+    try {
+      final db = ref.read(databaseProvider);
+      final result = TemplateIo.parse(text, home: Currencies.home);
+      final existing = await db.watchTemplates().first;
+      var added = 0, duplicates = 0;
+      for (final c in result.templates) {
+        final dup = existing.any((e) => e.specJson == c.specJson.value && e.senderPattern == c.senderPattern.value);
+        if (dup) {
+          duplicates++;
+          continue;
+        }
+        await db.saveTemplate(c);
+        added++;
+      }
+      // Newly imported rules also read messages that were skipped earlier.
+      final read = added > 0 ? await ref.read(ingestionProvider).applyTemplatesToStored() : 0;
+      messenger.showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 7),
+          content: Text(
+            'Imported $added rule${added == 1 ? '' : 's'}'
+            '${duplicates > 0 ? ' · $duplicates already there' : ''}'
+            '${result.skipped.isNotEmpty ? ' · ${result.skipped.length} skipped (${result.skipped.first})' : ''}'
+            '${read > 0 ? ' · $read earlier message${read == 1 ? '' : 's'} added' : ''}',
+          ),
+        ),
+      );
+    } on TemplateFormatException catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text(e.message)));
+    }
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -61,7 +145,21 @@ class TemplatesScreen extends ConsumerWidget {
     final db = ref.read(databaseProvider);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Message templates')),
+      appBar: AppBar(
+        title: const Text('Message templates'),
+        actions: [
+          PopupMenuButton<String>(
+            tooltip: 'Import / export',
+            onSelected: (v) => _menu(context, ref, v, templates),
+            itemBuilder: (_) => [
+              const PopupMenuItem(value: 'file', child: Text('Import rules from file…')),
+              const PopupMenuItem(value: 'paste', child: Text('Import rules from pasted text…')),
+              PopupMenuItem(value: 'export', enabled: templates.isNotEmpty, child: const Text('Export all rules…')),
+              const PopupMenuItem(value: 'regex', child: Text('New regex rule…')),
+            ],
+          ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => openTemplateEditor(context),
         icon: const Icon(PhosphorIconsBold.plus),
@@ -73,8 +171,8 @@ class TemplatesScreen extends ConsumerWidget {
           Padding(
             padding: const EdgeInsets.only(left: 4, bottom: 12),
             child: Text(
-              'Did Pckt miss a bank message? Pick it below (or paste it), tap the amount and a few other words, and '
-              'Pckt will read every message that looks like it, including the old ones.',
+              'Did Pckt miss a bank message or get Debit / Credit (Dr / Cr) wrong? Pick it below (or paste it), '
+              'tap the amount, Debit/Credit word and other fields, and Pckt will read every message like it.',
               style: context.text.bodySmall?.copyWith(color: context.colors.onSurfaceVariant),
             ),
           ),
@@ -104,7 +202,7 @@ class TemplatesScreen extends ConsumerWidget {
                         ),
                       ),
                       const SizedBox(width: 10),
-                      const FilledButton.tonal(onPressed: null, child: Text('Teach')),
+                      InfoPill(icon: PhosphorIconsBold.magicWand, label: 'Teach', color: context.colors.primary),
                     ],
                   ),
                 ),
@@ -144,41 +242,56 @@ class TemplatesScreen extends ConsumerWidget {
                     ) ??
                     false,
                 onDismissed: (_) => db.deleteTemplate(t.id),
-                child: AppCard(
-                  padding: const EdgeInsets.fromLTRB(14, 12, 6, 12),
-                  onTap: () => openTemplateEditor(context, existing: t),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(t.name, style: context.text.titleSmall),
-                            const SizedBox(height: 4),
-                            Text(
-                              t.sampleBody,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: context.text.bodySmall?.copyWith(color: context.colors.onSurfaceVariant),
-                            ),
-                            const SizedBox(height: 8),
-                            Wrap(
-                              spacing: 6,
+                child: Builder(
+                  builder: (context) {
+                    final decoded = TemplateSpec.decode(t.specJson);
+                    return AppCard(
+                      padding: const EdgeInsets.fromLTRB(14, 12, 6, 12),
+                      onTap: () => openTemplateEditor(context, existing: t),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                InfoPill(icon: PhosphorIconsBold.chatText, label: t.senderPattern ?? 'Any sender'),
-                                InfoPill(
-                                  icon: PhosphorIconsBold.checkCircle,
-                                  label: '${t.hits} read',
-                                  color: t.hits > 0 ? Palette.mint : null,
+                                Text(t.name, style: context.text.titleSmall),
+                                const SizedBox(height: 4),
+                                Text(
+                                  t.sampleBody,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: context.text.bodySmall?.copyWith(color: context.colors.onSurfaceVariant),
+                                ),
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  children: [
+                                    InfoPill(icon: PhosphorIconsBold.chatText, label: t.senderPattern ?? 'Any sender'),
+                                    if (decoded?.directionToken != null)
+                                      InfoPill(
+                                        icon: PhosphorIconsBold.arrowsLeftRight,
+                                        label:
+                                            '"${decoded!.directionToken}" = ${decoded.direction == TxnDirection.credit ? 'Credited' : 'Debited'}',
+                                        color: decoded.direction == TxnDirection.credit ? Palette.mint : Palette.coral,
+                                      ),
+                                    if (decoded?.isRegex ?? false)
+                                      const InfoPill(icon: PhosphorIconsBold.magicWand, label: 'Regex rule'),
+                                    InfoPill(
+                                      icon: PhosphorIconsBold.checkCircle,
+                                      label: '${t.hits} read',
+                                      color: t.hits > 0 ? Palette.mint : null,
+                                    ),
+                                  ],
                                 ),
                               ],
                             ),
-                          ],
-                        ),
+                          ),
+                          Switch(value: t.enabled, onChanged: (v) => db.setTemplateEnabled(t.id, v)),
+                        ],
                       ),
-                      Switch(value: t.enabled, onChanged: (v) => db.setTemplateEnabled(t.id, v)),
-                    ],
-                  ),
+                    );
+                  },
                 ),
               ),
             ),
@@ -188,32 +301,38 @@ class TemplatesScreen extends ConsumerWidget {
   }
 }
 
-enum _Field { amount, merchant, account, reference }
+enum _Field { amount, direction, merchant, account, reference, balance }
 
 extension on _Field {
   String get label => switch (this) {
     _Field.amount => 'Amount',
+    _Field.direction => 'Debit / Credit',
     _Field.merchant => 'Shop / person',
     _Field.account => 'Account digits',
     _Field.reference => 'Reference no.',
+    _Field.balance => 'Acc Bal',
   };
   Color get color => switch (this) {
     _Field.amount => Palette.mint,
+    _Field.direction => const Color(0xFFF472B6),
     _Field.merchant => Palette.violet,
     _Field.account => Palette.amber,
     _Field.reference => Palette.coral,
+    _Field.balance => Palette.sky,
   };
   bool get multiWord => this == _Field.merchant;
 }
 
 /// The "Teach Pckt" editor: shows one message as tappable words; the user
-/// picks which word is the amount, the shop, the account…
+/// picks which word is the amount, the Debit/Credit indicator (Dr/Cr/debited/credited),
+/// the shop, the account, the reference, and the closing balance.
 class TemplateEditorScreen extends ConsumerStatefulWidget {
-  const TemplateEditorScreen({super.key, this.sender, this.body, this.existing});
+  const TemplateEditorScreen({super.key, this.sender, this.body, this.existing, this.sourceMessage});
 
   final String? sender;
   final String? body;
   final ParserTemplate? existing;
+  final RawMessage? sourceMessage;
 
   @override
   ConsumerState<TemplateEditorScreen> createState() => _TemplateEditorState();
@@ -223,7 +342,11 @@ class _TemplateEditorState extends ConsumerState<TemplateEditorScreen> {
   late final _bodyCtrl = TextEditingController(text: widget.body ?? '');
   late final _senderCtrl = TextEditingController(text: widget.sender ?? '');
   late final _nameCtrl = TextEditingController(text: widget.existing?.name ?? '');
+  late final _debitWordsCtrl = TextEditingController(text: defaultDebitTokens.join(', '));
+  late final _creditWordsCtrl = TextEditingController(text: defaultCreditTokens.join(', '));
   var _direction = TxnDirection.debit;
+  var _dynamicDirection = true;
+  var _showCustomWords = false;
   var _transfer = false;
   var _limitSender = true;
   var _active = _Field.amount;
@@ -241,10 +364,14 @@ class _TemplateEditorState extends ConsumerState<TemplateEditorScreen> {
       final spec = TemplateSpec.decode(ex.specJson);
       if (spec != null) {
         _direction = spec.direction;
+        _dynamicDirection = spec.dynamicDirection;
         _transfer = spec.transfer;
+        _debitWordsCtrl.text = spec.debitTokens.join(', ');
+        _creditWordsCtrl.text = spec.creditTokens.join(', ');
       }
       _limitSender = ex.senderPattern != null;
       _suggest(keepDirection: true);
+      _restoreSelections(ex);
     } else if (widget.body != null) {
       _suggest();
     }
@@ -255,6 +382,8 @@ class _TemplateEditorState extends ConsumerState<TemplateEditorScreen> {
     _bodyCtrl.dispose();
     _senderCtrl.dispose();
     _nameCtrl.dispose();
+    _debitWordsCtrl.dispose();
+    _creditWordsCtrl.dispose();
     super.dispose();
   }
 
@@ -268,14 +397,39 @@ class _TemplateEditorState extends ConsumerState<TemplateEditorScreen> {
   void _suggest({bool keepDirection = false}) {
     final s = TemplateEngine.suggest(_body);
     _sel.clear();
-    for (final (f, sel) in [(_Field.amount, s.amount), (_Field.account, s.account), (_Field.reference, s.reference)]) {
+    for (final (f, sel) in [
+      (_Field.amount, s.amount),
+      (_Field.direction, s.directionSel),
+      (_Field.account, s.account),
+      (_Field.reference, s.reference),
+      (_Field.balance, s.balance),
+    ]) {
       final r = _tokenRange(sel);
       if (r != null) _sel[f] = r;
     }
     if (!keepDirection) _direction = s.direction;
-    // Re-open an existing template: show what it reads from its own sample.
     final ex = widget.existing;
     if (ex != null) _active = _Field.merchant;
+  }
+
+  /// Shows what the saved template reads from its own sample, instead of the
+  /// automatic guesses.
+  void _restoreSelections(ParserTemplate ex) {
+    final loc = TemplateEngine.locate(ex.specJson, _body);
+    final found = <_Field, Sel?>{
+      _Field.amount: loc.amount,
+      _Field.direction: loc.direction,
+      _Field.merchant: loc.merchant,
+      _Field.account: loc.account,
+      _Field.reference: loc.reference,
+      _Field.balance: loc.balance,
+    };
+    if (found.values.every((v) => v == null)) return;
+    _sel.clear();
+    for (final e in found.entries) {
+      final r = _tokenRange(e.value);
+      if (r != null) _sel[e.key] = r;
+    }
   }
 
   Sel? _selOf(_Field f) {
@@ -293,13 +447,33 @@ class _TemplateEditorState extends ConsumerState<TemplateEditorScreen> {
       }
       final cur = _sel[_active];
       if (!_active.multiWord || cur == null) {
-        _sel[_active] = (i, i);
+        if (cur != null && cur.$1 == i && cur.$2 == i && _active != _Field.amount) {
+          _sel.remove(_active);
+        } else {
+          _sel[_active] = (i, i);
+          if (_active == _Field.direction) {
+            final word = _tokens[i].text.toLowerCase().replaceAll(RegExp(r'[^a-z]'), '');
+            if (const {'cr', 'credited', 'credit', 'received', 'deposited', 'refund', 'refunded', 'in'}.contains(word)) {
+              _direction = TxnDirection.credit;
+            } else if (const {'dr', 'debited', 'debit', 'spent', 'paid', 'withdrawn', 'deducted', 'sent', 'out'}.contains(word)) {
+              _direction = TxnDirection.debit;
+            }
+          }
+        }
       } else if (i >= cur.$1 && i <= cur.$2) {
         _sel.remove(_active);
       } else {
         _sel[_active] = (i < cur.$1 ? i : cur.$1, i > cur.$2 ? i : cur.$2);
       }
     });
+  }
+
+  List<String> _parseWordList(String raw, List<String> fallback) {
+    final list = [
+      for (final p in raw.split(RegExp(r'[,;\n]+')))
+        if (p.trim().isNotEmpty) p.trim().toLowerCase(),
+    ];
+    return list.isEmpty ? fallback : list;
   }
 
   TemplateSpec? _spec() {
@@ -309,9 +483,14 @@ class _TemplateEditorState extends ConsumerState<TemplateEditorScreen> {
       _body,
       direction: _direction,
       amount: amount,
+      directionSel: _selOf(_Field.direction),
+      dynamicDirection: _dynamicDirection,
+      debitTokens: _parseWordList(_debitWordsCtrl.text, defaultDebitTokens),
+      creditTokens: _parseWordList(_creditWordsCtrl.text, defaultCreditTokens),
       merchant: _selOf(_Field.merchant),
       account: _selOf(_Field.account),
       reference: _selOf(_Field.reference),
+      balance: _selOf(_Field.balance),
       transfer: _transfer,
     );
   }
@@ -333,7 +512,7 @@ class _TemplateEditorState extends ConsumerState<TemplateEditorScreen> {
     final sender = _senderCtrl.text.trim();
     final header = sender.isEmpty ? null : TemplateEngine.headerOf(sender);
     final name = _nameCtrl.text.trim().isEmpty
-        ? '${header ?? 'Custom'} ${_transfer ? 'transfer' : _direction == TxnDirection.credit ? 'credit' : 'debit'}'
+        ? '${header ?? 'Custom'} ${_transfer ? 'transfer' : spec.directionField != null && _dynamicDirection ? 'debit/credit' : _direction == TxnDirection.credit ? 'credit' : 'debit'}'
         : _nameCtrl.text.trim();
     final ex = widget.existing;
     final id = await db.saveTemplate(
@@ -348,13 +527,20 @@ class _TemplateEditorState extends ConsumerState<TemplateEditorScreen> {
       ),
     );
     final saved = (await db.enabledTemplates()).where((t) => t.id == id).firstOrNull;
-    final added = saved == null ? 0 : await ref.read(ingestionProvider).applyTemplatesToStored(only: saved);
+    var added = 0;
+    if (saved != null) {
+      if (widget.sourceMessage != null) {
+        final updated = await ref.read(ingestionProvider).applyTemplateToMessage(widget.sourceMessage!, saved);
+        if (updated) added++;
+      }
+      added += await ref.read(ingestionProvider).applyTemplatesToStored(only: saved);
+    }
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
           added > 0
-              ? 'Template saved · $added earlier message${added == 1 ? '' : 's'} added as transactions'
+              ? 'Template saved · $added message${added == 1 ? '' : 's'} updated/added as transactions'
               : 'Template saved · new messages like this will be read automatically',
         ),
       ),
@@ -368,6 +554,9 @@ class _TemplateEditorState extends ConsumerState<TemplateEditorScreen> {
     final tokens = _tokens;
     final spec = _spec();
     final reading = spec == null ? null : TemplateEngine.read(spec.encode(), body, currency: Currencies.home);
+    final dirSel = _selOf(_Field.direction);
+    final tappedDirWord = dirSel?.of(body).trim();
+    final effectiveDir = reading?.direction ?? _direction;
     final owner = <int, _Field>{};
     for (final e in _sel.entries) {
       for (var i = e.value.$1; i <= e.value.$2; i++) {
@@ -408,18 +597,18 @@ class _TemplateEditorState extends ConsumerState<TemplateEditorScreen> {
             const SizedBox(height: 16),
           ],
           if (body.isNotEmpty) ...[
-            Text('1. What happened to your money?', style: context.text.titleSmall),
+            Text('1. What happened to your money in this message?', style: context.text.titleSmall),
             const SizedBox(height: 8),
             SegmentedButton<TxnDirection>(
               segments: const [
                 ButtonSegment(
                   value: TxnDirection.debit,
-                  label: Text('Money out'),
+                  label: Text('Expense · Debited'),
                   icon: Icon(PhosphorIconsBold.arrowUpRight),
                 ),
                 ButtonSegment(
                   value: TxnDirection.credit,
-                  label: Text('Money in'),
+                  label: Text('Income · Credited'),
                   icon: Icon(PhosphorIconsBold.arrowDownLeft),
                 ),
               ],
@@ -481,9 +670,109 @@ class _TemplateEditorState extends ConsumerState<TemplateEditorScreen> {
                   ? 'Tap the first and last word of the name.'
                   : _active == _Field.amount
                   ? 'Tap the number that is the amount of this payment (not the balance).'
+                  : _active == _Field.direction
+                  ? 'Tap the word that tells whether money was debited or credited (e.g. "debited", "credited", "Dr", "Cr", "spent", "received").'
+                  : _active == _Field.balance
+                  ? 'Optional. Tap the closing account balance the bank states after this transaction ("Avl Bal", "Bal").'
                   : 'Optional. Tap the ${_active.label.toLowerCase()} in the message.',
               style: context.text.bodySmall?.copyWith(color: context.colors.onSurfaceVariant),
             ),
+            if (tappedDirWord != null && !_transfer) ...[
+              const SizedBox(height: 12),
+              AppCard(
+                color: _Field.direction.color.withValues(alpha: 0.10),
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: _Field.direction.color.withValues(alpha: 0.25),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            '"$tappedDirWord"',
+                            style: context.text.labelLarge?.copyWith(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'What does "$tappedDirWord" mean in this bank message?',
+                            style: context.text.labelLarge,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    SegmentedButton<TxnDirection>(
+                      segments: const [
+                        ButtonSegment(
+                          value: TxnDirection.debit,
+                          label: Text('Debited · Expense'),
+                          icon: Icon(PhosphorIconsBold.arrowUpRight, size: 16),
+                        ),
+                        ButtonSegment(
+                          value: TxnDirection.credit,
+                          label: Text('Credited · Income'),
+                          icon: Icon(PhosphorIconsBold.arrowDownLeft, size: 16),
+                        ),
+                      ],
+                      selected: {_direction},
+                      onSelectionChanged: (s) => setState(() => _direction = s.first),
+                    ),
+                    const SizedBox(height: 6),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      value: _dynamicDirection,
+                      onChanged: (v) => setState(() => _dynamicDirection = v),
+                      title: const Text('Also detect opposite messages from this bank'),
+                      subtitle: Text(
+                        _direction == TxnDirection.credit
+                            ? ' "$tappedDirWord" → Income (Credited), and Dr / debited in the same place → Expense (Debited)'
+                            : ' "$tappedDirWord" → Expense (Debited), and Cr / credited in the same place → Income (Credited)',
+                      ),
+                    ),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                        onPressed: () => setState(() => _showCustomWords = !_showCustomWords),
+                        icon: Icon(
+                          PhosphorIconsRegular.slidersHorizontal,
+                          size: 14,
+                        ),
+                        label: const Text('Customize Dr / Cr words for this bank'),
+                      ),
+                    ),
+                    if (_showCustomWords) ...[
+                      const SizedBox(height: 6),
+                      TextField(
+                        controller: _debitWordsCtrl,
+                        onChanged: (_) => setState(() {}),
+                        decoration: const InputDecoration(
+                          labelText: 'Words that mean Expense / Debited',
+                          helperText: 'Comma-separated, e.g. dr, debited, debit, spent, paid, withdrawn',
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: _creditWordsCtrl,
+                        onChanged: (_) => setState(() {}),
+                        decoration: const InputDecoration(
+                          labelText: 'Words that mean Income / Credited',
+                          helperText: 'Comma-separated, e.g. cr, credited, credit, received, deposited',
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 16),
             Text('3. Check', style: context.text.titleSmall),
             const SizedBox(height: 8),
@@ -499,14 +788,38 @@ class _TemplateEditorState extends ConsumerState<TemplateEditorScreen> {
                   : Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          '${_transfer ? 'Transfer' : _direction == TxnDirection.credit ? 'Received' : 'Spent'} '
-                          '${money(reading.amountMinor, forceDecimals: true)}',
-                          style: context.text.titleMedium,
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '${_transfer ? 'Transfer' : effectiveDir == TxnDirection.credit ? 'Received (Income)' : 'Spent (Expense)'} '
+                                '${money(reading.amountMinor, forceDecimals: true)}',
+                                style: context.text.titleMedium?.copyWith(
+                                  color: _transfer
+                                      ? null
+                                      : effectiveDir == TxnDirection.credit
+                                      ? Palette.income
+                                      : null,
+                                ),
+                              ),
+                            ),
+                            if (reading.matchedDirectionToken != null && !_transfer)
+                              InfoPill(
+                                icon: effectiveDir == TxnDirection.credit
+                                    ? PhosphorIconsBold.arrowDownLeft
+                                    : PhosphorIconsBold.arrowUpRight,
+                                label:
+                                    '"${reading.matchedDirectionToken}" → ${effectiveDir == TxnDirection.credit ? 'Credited' : 'Debited'}',
+                                color: effectiveDir == TxnDirection.credit ? Palette.mint : Palette.coral,
+                              ),
+                          ],
                         ),
-                        if (reading.merchant != null) Text(_direction == TxnDirection.credit ? 'From ${reading.merchant}' : 'At ${reading.merchant}'),
+                        if (reading.merchant != null)
+                          Text(effectiveDir == TxnDirection.credit ? 'From ${reading.merchant}' : 'At ${reading.merchant}'),
                         if (reading.account != null) Text('Account ••${reading.account}'),
                         if (reading.reference != null) Text('Ref ${reading.reference}'),
+                        if (reading.balanceMinor != null)
+                          Text('Account balance ${money(reading.balanceMinor!, forceDecimals: true)}'),
                       ],
                     ),
             ),
@@ -530,7 +843,7 @@ class _TemplateEditorState extends ConsumerState<TemplateEditorScreen> {
             FilledButton(
               style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(50)),
               onPressed: spec == null || reading == null || _saving ? null : _save,
-              child: Text(_saving ? 'Saving…' : 'Save template & scan old messages'),
+              child: Text(_saving ? 'Saving…' : 'Save template & scan stored messages'),
             ),
           ],
         ],

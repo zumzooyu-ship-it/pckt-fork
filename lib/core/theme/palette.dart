@@ -8,6 +8,7 @@ abstract final class Palette {
   static const violet = Color(0xFF8B7CF6);
   static const coral = Color(0xFFFF6B6B);
   static const amber = Color(0xFFFFB547);
+  static const sky = Color(0xFF4DB6FF);
 
   // Dark surfaces
   static const ink = Color(0xFF0B0C10);

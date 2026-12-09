@@ -1,12 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../core/theme/category_icons.dart';
 import '../../core/theme/icons.dart';
 import '../../core/theme/palette.dart';
 import '../../data/db/database.dart';
 import '../../providers.dart';
+import '../../providers_extra.dart';
 import '../../ui/widgets.dart';
+import '../insights/spending_breakdown_screen.dart';
 import 'manage_widgets.dart';
 
 class CategoriesScreen extends ConsumerStatefulWidget {
@@ -39,7 +42,16 @@ class _CategoriesScreenState extends ConsumerState<CategoriesScreen> {
     final all = ref.watch(categoriesProvider).value ?? const <Category>[];
     final shown = all.where((c) => c.isIncome == _income).toList();
     return Scaffold(
-      appBar: AppBar(title: const Text('Categories')),
+      appBar: AppBar(
+        title: const Text('Categories'),
+        actions: [
+          IconButton(
+            tooltip: 'Auto-rules',
+            icon: const Icon(PhosphorIconsRegular.magicWand),
+            onPressed: () => _showMerchantRulesSheet(context),
+          ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => showCategoryEditor(context, income: _income),
         icon: const Icon(PhosphorIconsBold.plus),
@@ -255,6 +267,32 @@ class _CategoryEditorState extends ConsumerState<_CategoryEditor> {
           ),
           const SizedBox(height: 20),
           FilledButton(onPressed: _name.text.trim().isEmpty ? null : _save, child: const Text('Save')),
+          if (c != null) ...[
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: () {
+                final nav = Navigator.of(context);
+                final router = GoRouter.of(context);
+                if ((c.seedName ?? c.name) == 'Transfers') {
+                  nav.popUntil((r) => r.isFirst);
+                  router.go('/activity?filter=transfers');
+                } else {
+                  nav.pop();
+                  nav.push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => CategoryDetailScreen(
+                        category: c,
+                        range: (DateTime(2000), DateTime.now().add(const Duration(days: 1))),
+                        rangeText: 'All time',
+                      ),
+                    ),
+                  );
+                }
+              },
+              icon: const Icon(PhosphorIconsRegular.listBullets, size: 18),
+              label: const Text('View transactions'),
+            ),
+          ],
           if (c != null && !_protected) ...[
             const SizedBox(height: 8),
             TextButton.icon(
@@ -335,4 +373,74 @@ class _MoveToDialogState extends State<_MoveToDialog> {
       ),
     ],
   );
+}
+
+Future<void> _showMerchantRulesSheet(BuildContext context) => showModalBottomSheet(
+  context: context,
+  isScrollControlled: true,
+  useSafeArea: true,
+  builder: (_) => DraggableScrollableSheet(
+    expand: false,
+    initialChildSize: 0.75,
+    maxChildSize: 0.95,
+    builder: (_, scroll) => _MerchantRulesSheet(scroll: scroll),
+  ),
+);
+
+class _MerchantRulesSheet extends ConsumerWidget {
+  const _MerchantRulesSheet({required this.scroll});
+  final ScrollController scroll;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final rules = ref.watch(merchantRulesProvider).value ?? const <MerchantRule>[];
+    final cats = {for (final c in ref.watch(categoriesProvider).value ?? const <Category>[]) c.id: c};
+    final db = ref.read(databaseProvider);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Learned merchant rules', style: context.text.titleLarge),
+              Text(
+                'Merchants automatically sorted into a category when picked up.',
+                style: context.text.bodySmall?.copyWith(color: context.colors.onSurfaceVariant),
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: rules.isEmpty
+              ? const EmptyState(
+                  icon: PhosphorIconsFill.magicWand,
+                  title: 'No auto-rules yet',
+                  message: 'When you recategorise a merchant and choose "Always", the rule appears here.',
+                )
+              : ListView.builder(
+                  controller: scroll,
+                  padding: const EdgeInsets.fromLTRB(8, 4, 8, 24),
+                  itemCount: rules.length,
+                  itemBuilder: (_, i) {
+                    final r = rules[i];
+                    final cat = cats[r.categoryId];
+                    return ListTile(
+                      leading: CategoryBadge(category: cat, size: 36),
+                      title: Text(r.pattern),
+                      subtitle: Text('→ ${cat?.name ?? 'Unknown'}'),
+                      trailing: IconButton(
+                        tooltip: 'Delete rule',
+                        icon: const Icon(PhosphorIconsRegular.trash, size: 18),
+                        onPressed: () => db.deleteMerchantRule(r.id),
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
 }

@@ -17,6 +17,7 @@ ParsedTxn ok(String sender, String body) {
 }
 
 void main() {
+  _v109MerchantTests();
   group('dates are never merchants', () {
     for (final s in [
       'Sep 06',
@@ -212,6 +213,39 @@ void main() {
         categoryOf('AD-HDFCBK-S', 'Reversal of Rs 250.00 credited to HDFC Bank Card x1234 from Sep 06 txn'),
         'Refunds & Cashback',
       );
+    });
+  });
+}
+
+// v1.0.9: merchants that used to come out empty.
+void _v109MerchantTests() {
+  ParsedTxn parseOne(String sender, String body) {
+    final r = const SmsParser().parse(
+      RawInput(source: SourceKind.sms, externalId: body.hashCode.toString(), sender: sender, body: body, receivedAt: DateTime(2026, 11, 12, 10)),
+    );
+    return (r as Parsed).txn;
+  }
+
+  group('v1.0.9 merchant extraction', () {
+    test('Axis card spend names the merchant after the IST timestamp', () {
+      final t = parseOne('JD-AXISBK-S', 'Spent INR 3,450.00 Axis Bank Card no. XX4321 12-11-26 18:22:11 IST AMAZON IN Avl Limit: INR 96,550.00');
+      expect(t.direction, TxnDirection.debit);
+      expect(t.amountMinor, 345000);
+      expect(t.merchant, isNotNull);
+      expect(t.merchant!.toLowerCase(), contains('amazon'));
+    });
+
+    test('refund "at MYNTRA has been credited" names the merchant', () {
+      final t = parseOne('VM-HDFCBK-S', 'Refund of Rs 899.00 for your order at MYNTRA has been credited to your A/c XX1234 on 12-11-26.');
+      expect(t.direction, TxnDirection.credit);
+      expect(t.merchant!.toLowerCase(), contains('myntra'));
+    });
+
+    test('dashed UPI-DR path reads the payee and not the trailing balance text', () {
+      final t = parseOne('VM-IDFCFB-S', 'Your a/c XX9999 is debited INR 1,100.00 on 12/11/2026 for UPI-DR/432112345678/Lal PathLabs. Cr bal INR 5,000');
+      expect(t.direction, TxnDirection.debit);
+      expect(t.merchant!.toLowerCase(), contains('lal pathlabs'));
+      expect(t.merchant!.toLowerCase(), isNot(contains('bal')));
     });
   });
 }

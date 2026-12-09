@@ -1,18 +1,18 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../core/theme/icons.dart';
-
 import '../../core/format.dart';
+import '../../core/theme/icons.dart';
 import '../../core/theme/palette.dart';
 import '../../data/db/database.dart';
 import '../../data/db/extras.dart';
-import '../settings/manage_widgets.dart' show accountLabel;
+import '../../ingestion/categorizer.dart';
 import '../../providers.dart';
+import '../../providers_extra.dart';
 import '../../ui/amount_field.dart';
 import '../../ui/currency_picker.dart';
+import '../../ui/form_fields.dart';
 import '../../ui/widgets.dart';
-import 'category_picker.dart';
 
 Future<void> showAddTransactionSheet(BuildContext context) => showModalBottomSheet(
   context: context,
@@ -20,6 +20,8 @@ Future<void> showAddTransactionSheet(BuildContext context) => showModalBottomShe
   useSafeArea: true,
   builder: (_) => const _AddSheet(),
 );
+
+const _lastAccountKey = 'add.lastAccountId';
 
 class _AddSheet extends ConsumerStatefulWidget {
   const _AddSheet();
@@ -32,6 +34,7 @@ class _AddSheetState extends ConsumerState<_AddSheet> {
   final _amount = TextEditingController();
   final _merchant = TextEditingController();
   final _converted = TextEditingController();
+  final _note = TextEditingController();
   var _currency = Currencies.home;
   var _direction = TxnDirection.debit;
   int? _categoryId;
@@ -39,7 +42,18 @@ class _AddSheetState extends ConsumerState<_AddSheet> {
   var _transfer = false;
   int? _fromId;
   int? _toId;
-  final _note = TextEditingController();
+  int? _accountId;
+  var _categoryPicked = false;
+  var _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Start from the account used last time, if it still exists.
+    _accountId = ref.read(prefsProvider).getInt(_lastAccountKey);
+    // A Cash account is always there to pick when the money was cash.
+    ref.read(databaseProvider).ensureCashAccount();
+  }
 
   @override
   void dispose() {
@@ -50,29 +64,27 @@ class _AddSheetState extends ConsumerState<_AddSheet> {
     super.dispose();
   }
 
+  bool get _futureTime => _at.isAfter(DateTime.now().add(const Duration(minutes: 2)));
+
   Future<void> _save() async {
+    if (_saving) return;
     final minor = parseAmountInput(_amount.text, currency: _currency);
     if (minor == null || minor <= 0) return;
-    if (_transfer) {
-      if (_fromId == null || _toId == null || _fromId == _toId) return;
-      await ref
-          .read(databaseProvider)
-          .addTransfer(
-            fromId: _fromId!,
-            toId: _toId!,
-            amountMinor: minor,
-            at: _at,
-            note: _note.text.trim().isEmpty ? null : _note.text.trim(),
-          );
-      if (mounted) Navigator.pop(context);
-      return;
-    }
-    final converted = _currency == Currencies.home
-        ? null
-        : parseAmountInput(_converted.text, currency: Currencies.home);
-    await ref
-        .read(databaseProvider)
-        .addManual(
+    final note = _note.text.trim().isEmpty ? null : _note.text.trim();
+    setState(() => _saving = true);
+    final db = ref.read(databaseProvider);
+    try {
+      if (_transfer) {
+        if (_fromId == null || _toId == null || _fromId == _toId) {
+          setState(() => _saving = false);
+          return;
+        }
+        await db.addTransfer(fromId: _fromId!, toId: _toId!, amountMinor: minor, at: _at, note: note);
+      } else {
+        final converted = _currency == Currencies.home ? null : parseAmountInput(_converted.text, currency: Currencies.home);
+        final accounts = ref.read(accountsProvider).value ?? const <Account>[];
+        final saveAccountId = accounts.any((a) => a.id == _accountId) ? _accountId : null;
+        await db.addManual(
           amountMinor: minor,
           currency: _currency,
           convertedMinor: converted != null && converted > 0 ? converted : null,
@@ -80,12 +92,26 @@ class _AddSheetState extends ConsumerState<_AddSheet> {
           at: _at,
           merchant: _merchant.text.trim().isEmpty ? null : _merchant.text.trim(),
           categoryId: _categoryId,
+          accountId: saveAccountId,
+          note: note,
         );
-    if (mounted) Navigator.pop(context);
+        final prefs = ref.read(prefsProvider);
+        if (saveAccountId != null) {
+          await prefs.setInt(_lastAccountKey, saveAccountId);
+        } else {
+          await prefs.remove(_lastAccountKey);
+        }
+      }
+      if (mounted) Navigator.pop(context);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not save: $e')));
+      }
+    }
   }
 
-  List<Widget> _transferFields(BuildContext context) {
-    final accounts = ref.watch(accountsProvider).value ?? const <Account>[];
+  List<Widget> _transferFields(BuildContext context, List<Account> accounts) {
     if (accounts.length < 2) {
       return [
         const SizedBox(height: 12),
@@ -99,35 +125,45 @@ class _AddSheetState extends ConsumerState<_AddSheet> {
         ),
       ];
     }
-    DropdownButtonFormField<int> picker(String label, int? value, ValueChanged<int?> onChanged) =>
-        DropdownButtonFormField<int>(
-          initialValue: value,
-          isExpanded: true,
-          decoration: InputDecoration(labelText: label, prefixIcon: const Icon(PhosphorIconsRegular.bank)),
-          items: [for (final a in accounts) DropdownMenuItem(value: a.id, child: Text(accountLabel(a), overflow: TextOverflow.ellipsis))],
-          onChanged: onChanged,
-        );
     return [
       const SizedBox(height: 12),
-      picker('From account', _fromId, (v) => setState(() => _fromId = v)),
+      AccountDropdown(
+        accounts: accounts,
+        value: _fromId,
+        label: 'From account',
+        allowNone: false,
+        onChanged: (v) => setState(() => _fromId = v),
+      ),
       const SizedBox(height: 12),
-      picker('To account', _toId, (v) => setState(() => _toId = v)),
+      AccountDropdown(
+        accounts: accounts,
+        value: _toId,
+        label: 'To account',
+        allowNone: false,
+        onChanged: (v) => setState(() => _toId = v),
+      ),
       if (_fromId != null && _fromId == _toId)
         Padding(
           padding: const EdgeInsets.only(top: 6, left: 4),
           child: Text('Pick two different accounts.', style: context.text.bodySmall?.copyWith(color: Palette.coral)),
         ),
-      const SizedBox(height: 12),
-      TextField(
-        controller: _note,
-        decoration: const InputDecoration(hintText: 'Note (optional)', prefixIcon: Icon(PhosphorIconsRegular.notePencil)),
-      ),
     ];
+  }
+
+  void _suggestCategory(String merchantText) {
+    if (_transfer || _categoryPicked) return;
+    final cats = ref.read(categoriesProvider).value ?? const <Category>[];
+    final rules = ref.read(merchantRulesProvider).value ?? const <MerchantRule>[];
+    final suggested = Categorizer(cats, rules).suggest(merchantText, income: _direction == TxnDirection.credit);
+    if (suggested != _categoryId) setState(() => _categoryId = suggested);
   }
 
   @override
   Widget build(BuildContext context) {
+    final accounts = ref.watch(accountsProvider).value ?? const <Account>[];
+    final safeAccountId = accounts.any((a) => a.id == _accountId) ? _accountId : null;
     final color = _direction == TxnDirection.credit ? Palette.income : context.colors.onSurface;
+    final credit = _direction == TxnDirection.credit;
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: SingleChildScrollView(
@@ -141,15 +177,22 @@ class _AddSheetState extends ConsumerState<_AddSheet> {
                 ButtonSegment(value: 1, label: Text('Income'), icon: Icon(PhosphorIconsBold.arrowDownLeft)),
                 ButtonSegment(value: 2, label: Text('Transfer'), icon: Icon(PhosphorIconsBold.arrowsClockwise)),
               ],
-              selected: {_transfer ? 2 : (_direction == TxnDirection.credit ? 1 : 0)},
+              selected: {_transfer ? 2 : (credit ? 1 : 0)},
               onSelectionChanged: (s) => setState(() {
                 _transfer = s.first == 2;
                 if (!_transfer) _direction = s.first == 1 ? TxnDirection.credit : TxnDirection.debit;
                 if (_transfer && _currency != Currencies.home) {
                   _currency = Currencies.home;
                   _amount.clear();
+                  _converted.clear();
                 }
                 _categoryId = null;
+                _categoryPicked = false;
+                if (!_transfer) {
+                  final cats = ref.read(categoriesProvider).value ?? const <Category>[];
+                  final rules = ref.read(merchantRulesProvider).value ?? const <MerchantRule>[];
+                  _categoryId = Categorizer(cats, rules).suggest(_merchant.text, income: _direction == TxnDirection.credit);
+                }
               }),
             ),
             const SizedBox(height: 20),
@@ -158,15 +201,17 @@ class _AddSheetState extends ConsumerState<_AddSheet> {
               autofocus: true,
               color: color,
               currency: _currency,
-              onCurrencyTap: () async {
-                final c = await showCurrencyPicker(context, selected: _currency);
-                if (c == null || c == _currency) return;
-                setState(() {
-                  _currency = c;
-                  _amount.clear();
-                  _converted.clear();
-                });
-              },
+              onCurrencyTap: _transfer
+                  ? null
+                  : () async {
+                      final c = await showCurrencyPicker(context, selected: _currency);
+                      if (c == null || c == _currency) return;
+                      setState(() {
+                        _currency = c;
+                        _amount.clear();
+                        _converted.clear();
+                      });
+                    },
             ),
             if (_currency != Currencies.home) ...[
               const SizedBox(height: 12),
@@ -181,51 +226,73 @@ class _AddSheetState extends ConsumerState<_AddSheet> {
                 ),
               ),
             ],
-            if (_transfer) ..._transferFields(context),
+            if (_transfer)
+              ..._transferFields(context, accounts)
+            else ...[
+              const SizedBox(height: 12),
+              TextField(
+                controller: _merchant,
+                textCapitalization: TextCapitalization.words,
+                onChanged: _suggestCategory,
+                decoration: InputDecoration(
+                  hintText: credit ? 'From whom?' : 'Where did you spend?',
+                  prefixIcon: const Icon(PhosphorIconsRegular.storefront),
+                ),
+              ),
+              const SizedBox(height: 12),
+              if (accounts.isEmpty)
+                Text(
+                  'No accounts yet. Add one in Settings → Accounts to say where this ${credit ? 'came in' : 'was paid from'}.',
+                  style: context.text.bodySmall?.copyWith(color: context.colors.onSurfaceVariant),
+                )
+              else
+                AccountDropdown(
+                  accounts: accounts,
+                  value: safeAccountId,
+                  label: credit ? 'Received in' : 'Paid from',
+                  onChanged: (v) => setState(() => _accountId = v),
+                ),
+            ],
+            const SizedBox(height: 12),
+            DateTimeRow(value: _at, onChanged: (d) => setState(() => _at = d)),
             if (!_transfer) ...[
+              const SizedBox(height: 12),
+              CategoryField(
+                selectedId: _categoryId,
+                income: credit,
+                onSelected: (c) => setState(() {
+                  _categoryId = c.id;
+                  _categoryPicked = true;
+                }),
+                onCleared: () => setState(() {
+                  _categoryId = null;
+                  _categoryPicked = false;
+                }),
+              ),
+            ],
             const SizedBox(height: 12),
             TextField(
-              controller: _merchant,
-              textCapitalization: TextCapitalization.words,
-              decoration: InputDecoration(
-                hintText: _direction == TxnDirection.debit ? 'Where did you spend?' : 'From whom?',
-                prefixIcon: const Icon(PhosphorIconsRegular.storefront),
+              controller: _note,
+              minLines: 1,
+              maxLines: 4,
+              textCapitalization: TextCapitalization.sentences,
+              decoration: const InputDecoration(
+                hintText: 'Notes (optional)',
+                prefixIcon: Icon(PhosphorIconsRegular.notePencil),
               ),
             ),
-            ],
-            const SizedBox(height: 12),
-            ListTile(
-              contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-              leading: const Icon(PhosphorIconsRegular.calendarBlank),
-              title: Text(dateTimeLabel(_at)),
-              onTap: () async {
-                final d = await showDatePicker(
-                  context: context,
-                  initialDate: _at,
-                  firstDate: DateTime(2015),
-                  lastDate: DateTime.now(),
-                );
-                if (d != null) setState(() => _at = DateTime(d.year, d.month, d.day, _at.hour, _at.minute));
-              },
-            ),
-            if (!_transfer) ...[
-              const SectionHeader('Category'),
-              CategoryPicker(
-                selectedId: _categoryId,
-                income: _direction == TxnDirection.credit,
-                onSelected: (c) => setState(() => _categoryId = c.id),
-              ),
-            ],
             const SizedBox(height: 20),
             ListenableBuilder(
               listenable: _amount,
               builder: (_, _) => FilledButton(
                 onPressed:
-                    (parseAmountInput(_amount.text, currency: _currency) ?? 0) > 0 &&
+                    !_saving &&
+                        !_futureTime &&
+                        (parseAmountInput(_amount.text, currency: _currency) ?? 0) > 0 &&
                         (!_transfer || (_fromId != null && _toId != null && _fromId != _toId))
                     ? _save
                     : null,
-                child: const Text('Save'),
+                child: Text(_saving ? 'Saving…' : 'Save'),
               ),
             ),
           ],

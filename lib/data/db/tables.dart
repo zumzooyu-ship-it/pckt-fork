@@ -210,4 +210,27 @@ class Bills extends Table {
   BoolColumn get active => boolean().withDefault(const Constant(true))();
   DateTimeColumn get lastPaidAt => dateTime().nullable()();
   DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
+
+  /// When the bill / subscription started (first due date), for its history.
+  /// Null on bills from before v6: [createdAt] is used instead.
+  DateTimeColumn get startedOn => dateTime().nullable()();
+}
+
+/// One payment of a bill / subscription: usually a linked bank transaction
+/// (whatever amount was really paid), or just a "paid on" date. The bill's own
+/// amount is only a reference and never has to match.
+class BillPayments extends Table {
+  IntColumn get id => integer().autoIncrement()();
+  IntColumn get billId => integer().references(Bills, #id, onDelete: KeyAction.cascade)();
+
+  /// The linked transaction; null when marked paid without picking one.
+  IntColumn get transactionId => integer().nullable().references(Transactions, #id, onDelete: KeyAction.cascade)();
+
+  /// The due date this payment settles (decides the month it is listed under).
+  DateTimeColumn get cycleDue => dateTime()();
+  DateTimeColumn get paidAt => dateTime()();
+
+  /// What was actually paid, in minor units (0 when unknown).
+  IntColumn get amountMinor => integer().withDefault(const Constant(0))();
+  DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
 }

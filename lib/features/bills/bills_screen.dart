@@ -10,9 +10,13 @@ import '../../data/db/extras.dart';
 import '../../providers.dart';
 import '../../providers_extra.dart';
 import '../../ui/amount_field.dart';
+import '../../ui/currency_picker.dart';
+import '../../ui/form_fields.dart';
 import '../../ui/widgets.dart';
-import '../activity/category_picker.dart';
+import 'bill_detail_screen.dart';
+import 'bill_detection.dart';
 import 'bill_schedule.dart';
+import 'mark_paid_sheet.dart';
 
 /// Bills & subscriptions the user added by hand, with reminders.
 class BillsScreen extends ConsumerWidget {
@@ -20,15 +24,28 @@ class BillsScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    ref.watch(homeCurrencyProvider);
     final bills = ref.watch(billsProvider).value ?? const <Bill>[];
-    final today = DateTime.now();
+    final suggestions = ref.watch(billSuggestionsProvider);
+    final today = dateOnly(DateTime.now());
     final active = bills.where((b) => b.active).toList();
     final paused = bills.where((b) => !b.active).toList();
     final overdue = active.where((b) => daysUntil(b.nextDue, today) < 0).toList();
     final soon = active.where((b) => daysUntil(b.nextDue, today) >= 0 && daysUntil(b.nextDue, today) <= 7).toList();
     final later = active.where((b) => daysUntil(b.nextDue, today) > 7).toList();
-    final next30 = active
-        .where((b) => b.currency == Currencies.home && daysUntil(b.nextDue, today) <= 30)
+    var next30 = 0;
+    for (final b in active.where((b) => b.currency == Currencies.home && b.amountMinor > 0)) {
+      var d = dateOnly(b.nextDue);
+      if (daysUntil(d, today) < 0) continue;
+      var guard = 0;
+      while (daysUntil(d, today) <= 30 && guard++ < 10) {
+        next30 += b.amountMinor;
+        if (b.frequency == 'once') break;
+        d = advanceDue(d, b.frequency);
+      }
+    }
+    final overdueTotal = overdue
+        .where((b) => b.currency == Currencies.home)
         .fold<int>(0, (s, b) => s + b.amountMinor);
     final monthly = active
         .where((b) => b.currency == Currencies.home)
@@ -51,12 +68,15 @@ class BillsScreen extends ConsumerWidget {
 
     return Scaffold(
       appBar: AppBar(title: const Text('Bills & subscriptions')),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => showBillEditor(context),
-        icon: const Icon(PhosphorIconsBold.plus),
-        label: const Text('Add'),
-      ),
-      body: bills.isEmpty
+      // The empty state has its own button; the FAB only appears once there are bills.
+      floatingActionButton: bills.isEmpty && suggestions.isEmpty
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: () => showBillEditor(context),
+              icon: const Icon(PhosphorIconsBold.plus),
+              label: const Text('Add bill / subscription'),
+            ),
+      body: bills.isEmpty && suggestions.isEmpty
           ? EmptyState(
               icon: PhosphorIconsFill.bellRinging,
               title: 'No bills yet',
@@ -66,7 +86,7 @@ class BillsScreen extends ConsumerWidget {
               action: FilledButton.icon(
                 onPressed: () => showBillEditor(context),
                 icon: const Icon(PhosphorIconsBold.plus),
-                label: const Text('Add a bill'),
+                label: const Text('Add bill / subscription'),
               ),
             )
           : ListView(
@@ -83,6 +103,11 @@ class BillsScreen extends ConsumerWidget {
                             Text('Next 30 days', style: context.text.labelMedium),
                             const SizedBox(height: 4),
                             Text(money(next30), style: context.text.headlineSmall),
+                            if (overdueTotal > 0)
+                              Text(
+                                '${money(overdueTotal)} overdue',
+                                style: context.text.labelSmall?.copyWith(color: Palette.coral, fontWeight: FontWeight.w600),
+                              ),
                           ],
                         ),
                       ),
@@ -97,6 +122,10 @@ class BillsScreen extends ConsumerWidget {
                     ],
                   ),
                 ),
+                if (suggestions.isNotEmpty) ...[
+                  const SectionHeader('Found in your messages'),
+                  for (final s in suggestions) Padding(padding: const EdgeInsets.only(bottom: 8), child: BillSuggestionTile(suggestion: s)),
+                ],
                 const SizedBox(height: 8),
                 group('Overdue', overdue),
                 group('This week', soon),
@@ -126,23 +155,9 @@ class _BillTile extends ConsumerWidget {
         ? Palette.amber
         : Palette.mint;
 
-    Future<void> paid({required bool expense}) async {
-      await db.markBillPaid(b, recordExpense: expense);
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            b.frequency == 'once'
-                ? '${b.name} marked as paid'
-                : '${b.name} paid · next due ${dayLabel(advanceDue(b.nextDue, b.frequency))}',
-          ),
-        ),
-      );
-    }
-
     return AppCard(
       padding: const EdgeInsets.fromLTRB(14, 12, 6, 12),
-      onTap: () => showBillEditor(context, bill: b),
+      onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => BillDetailScreen(billId: b.id))),
       child: Row(
         children: [
           Container(
@@ -175,26 +190,105 @@ class _BillTile extends ConsumerWidget {
             onSelected: (v) async {
               switch (v) {
                 case 'paid':
-                  await paid(expense: false);
-                case 'paidExpense':
-                  await paid(expense: true);
+                  await showMarkPaidSheet(context, b);
+                case 'history':
+                  await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => BillDetailScreen(billId: b.id)));
+                case 'edit':
+                  await showBillEditor(context, bill: b);
                 case 'skip':
                   await db.skipBill(b);
                 case 'toggle':
                   await db.setBillActive(b.id, !b.active);
                 case 'delete':
-                  await db.deleteBill(b.id);
+                  if (await confirmDeleteBill(context, b)) await db.deleteBill(b.id);
               }
             },
             itemBuilder: (_) => [
-              if (b.active) ...[
-                const PopupMenuItem(value: 'paid', child: Text('Mark as paid')),
-                if (b.amountMinor > 0) const PopupMenuItem(value: 'paidExpense', child: Text('Paid · add as expense')),
-                if (b.frequency != 'once') const PopupMenuItem(value: 'skip', child: Text('Skip this one')),
-              ],
+              if (b.active) const PopupMenuItem(value: 'paid', child: Text('Mark as paid')),
+              const PopupMenuItem(value: 'history', child: Text('Payment history')),
+              const PopupMenuItem(value: 'edit', child: Text('Edit')),
+              if (b.active && b.frequency != 'once') const PopupMenuItem(value: 'skip', child: Text('Skip this cycle')),
               PopupMenuItem(value: 'toggle', child: Text(b.active ? 'Pause reminders' : 'Resume')),
               const PopupMenuItem(value: 'delete', child: Text('Delete')),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// "Delete this bill and its payment history?"
+Future<bool> confirmDeleteBill(BuildContext context, Bill b) async =>
+    await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text('Delete ${b.name}?'),
+        content: const Text('Its reminders and payment history are removed. Your transactions are not touched.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('Delete')),
+        ],
+      ),
+    ) ==
+    true;
+
+/// A bill the app spotted in the transactions: one tap adds it (with the
+/// payments already made as its history), or dismiss it.
+class BillSuggestionTile extends ConsumerWidget {
+  const BillSuggestionTile({super.key, required this.suggestion, this.compact = false});
+  final BillSuggestion suggestion;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final s = suggestion;
+    return AppCard(
+      color: Palette.violet.withValues(alpha: 0.10),
+      padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
+      child: Row(
+        children: [
+          Icon(s.isSubscription ? PhosphorIconsFill.repeat : PhosphorIconsFill.sparkle, color: Palette.violet),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(s.name, style: context.text.titleSmall, maxLines: 1, overflow: TextOverflow.ellipsis),
+                Text(
+                  '${frequencyLabel(s.frequency)} · about ${money(s.typicalMinor)} · ${s.payments.length} payments seen',
+                  style: context.text.labelSmall?.copyWith(color: context.colors.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+          TextButton(
+            onPressed: () async {
+              await ref.read(databaseProvider).addDetectedBill(
+                name: s.name,
+                frequency: s.frequency,
+                amountMinor: s.typicalMinor,
+                currency: s.currency ?? Currencies.home,
+                isSubscription: s.isSubscription,
+                nextDue: s.nextDue,
+                categoryId: s.categoryId,
+                accountId: s.accountId,
+                payments: s.payments,
+              );
+              if (ref.read(billRemindersEnabledProvider)) {
+                await ref.read(billNotificationsProvider).requestPermission();
+              }
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('${s.name} added · next due ${dayLabel(s.nextDue)}')));
+              }
+            },
+            child: const Text('Add'),
+          ),
+          IconButton(
+            tooltip: 'Not a bill',
+            visualDensity: VisualDensity.compact,
+            onPressed: () => ref.read(dismissedBillSuggestionsProvider.notifier).dismiss(s.key),
+            icon: const Icon(Icons.close, size: 16),
           ),
         ],
       ),
@@ -223,9 +317,10 @@ class _BillEditor extends ConsumerStatefulWidget {
 
 class _BillEditorState extends ConsumerState<_BillEditor> {
   late final _name = TextEditingController(text: widget.bill?.name ?? widget.presetName ?? '');
+  late var _currency = widget.bill?.currency ?? Currencies.home;
   late final _amount = TextEditingController(
     text: (widget.bill?.amountMinor ?? widget.presetAmount ?? 0) > 0
-        ? plainAmount(widget.bill?.amountMinor ?? widget.presetAmount!, Currencies.home)
+        ? amountInputText(widget.bill?.amountMinor ?? widget.presetAmount!, currency: _currency)
         : '',
   );
   late var _subscription = widget.bill?.isSubscription ?? widget.presetSubscription;
@@ -233,42 +328,52 @@ class _BillEditorState extends ConsumerState<_BillEditor> {
   late var _due = widget.bill?.nextDue ?? DateTime.now().add(const Duration(days: 7));
   late var _remind = widget.bill?.remindDaysBefore ?? 1;
   late int? _categoryId = widget.bill?.categoryId;
+  late int? _accountId = widget.bill?.accountId;
+  late var _active = widget.bill?.active ?? true;
+  late final _note = TextEditingController(text: widget.bill?.note ?? '');
+  late DateTime? _started = widget.bill?.startedOn;
 
   @override
   void dispose() {
     _name.dispose();
     _amount.dispose();
+    _note.dispose();
     super.dispose();
   }
 
   Future<void> _save() async {
     final name = _name.text.trim();
     if (name.isEmpty) return;
-    final currency = widget.bill?.currency ?? Currencies.home;
-    final minor = parseAmountInput(_amount.text, currency: currency) ?? 0;
+    final minor = parseAmountInput(_amount.text, currency: _currency) ?? 0;
     final ctrl = ref.read(databaseProvider);
     await ctrl.saveBill(
       BillsCompanion(
         id: widget.bill == null ? const Value.absent() : Value(widget.bill!.id),
         name: Value(name),
         amountMinor: Value(minor),
-        currency: Value(currency),
+        currency: Value(_currency),
         frequency: Value(_frequency),
         nextDue: Value(dateOnly(_due)),
         remindDaysBefore: Value(_remind),
         isSubscription: Value(_subscription),
         categoryId: Value(_categoryId),
-        active: const Value(true),
+        accountId: Value(_accountId),
+        note: Value(_note.text.trim().isEmpty ? null : _note.text.trim()),
+        startedOn: Value(_started == null ? null : dateOnly(_started!)),
+        active: Value(_active),
       ),
     );
     // Reminders need the notification permission (Android 13+).
-    await ref.read(billNotificationsProvider).requestPermission();
+    if (_active && ref.read(billRemindersEnabledProvider)) {
+      await ref.read(billNotificationsProvider).requestPermission();
+    }
     if (mounted) Navigator.pop(context);
   }
 
   @override
   Widget build(BuildContext context) {
-    final currency = widget.bill?.currency ?? Currencies.home;
+    final billHour = ref.watch(billReminderHourProvider);
+    final reminderTimeText = TimeOfDay(hour: billHour, minute: 0).format(context);
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: SingleChildScrollView(
@@ -276,6 +381,10 @@ class _BillEditorState extends ConsumerState<_BillEditor> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Text(widget.bill == null ? 'Add bill / subscription' : 'Edit ${widget.bill!.name}', style: context.text.titleLarge),
+            ),
             SegmentedButton<bool>(
               segments: const [
                 ButtonSegment(value: false, label: Text('Bill'), icon: Icon(PhosphorIconsBold.receipt)),
@@ -297,11 +406,28 @@ class _BillEditorState extends ConsumerState<_BillEditor> {
             const SizedBox(height: 12),
             TextField(
               controller: _amount,
-              keyboardType: TextInputType.numberWithOptions(decimal: currencyDigits(currency) > 0),
-              inputFormatters: [AmountInputFormatter(currency: currency)],
+              keyboardType: TextInputType.numberWithOptions(decimal: currencyDigits(_currency) > 0),
+              inputFormatters: [AmountInputFormatter(currency: _currency)],
               decoration: InputDecoration(
-                labelText: 'Amount (optional)',
-                prefixText: '${currencySymbol(currency)} ',
+                labelText: 'Amount (optional · just for reference)',
+                helperText: 'The real amount you pay each time can differ.',
+                prefixIcon: Padding(
+                  padding: const EdgeInsets.only(right: 4),
+                  child: TextButton(
+                    onPressed: () async {
+                      final c = await showCurrencyPicker(context, selected: _currency);
+                      if (c == null || c == _currency) return;
+                      setState(() {
+                        _currency = c;
+                        _amount.clear();
+                      });
+                    },
+                    child: Text(
+                      currencySymbol(_currency),
+                      style: context.text.titleMedium?.copyWith(color: context.colors.primary),
+                    ),
+                  ),
+                ),
               ),
             ),
             const SizedBox(height: 16),
@@ -325,13 +451,36 @@ class _BillEditorState extends ConsumerState<_BillEditor> {
               leading: const Icon(PhosphorIconsRegular.calendarBlank),
               title: Text(_frequency == 'once' ? 'Due on ${dayLabel(_due)}' : 'Next due ${dayLabel(_due)}'),
               onTap: () async {
+                final firstDue = DateTime.now().subtract(const Duration(days: 365 * 2));
+                final lastDue = DateTime.now().add(const Duration(days: 365 * 10));
+                final initDue = _due.isBefore(firstDue) ? firstDue : (_due.isAfter(lastDue) ? lastDue : _due);
                 final d = await showDatePicker(
                   context: context,
-                  initialDate: _due,
-                  firstDate: DateTime.now().subtract(const Duration(days: 365)),
-                  lastDate: DateTime.now().add(const Duration(days: 365 * 10)),
+                  initialDate: initDue,
+                  firstDate: firstDue,
+                  lastDate: lastDue,
                 );
                 if (d != null) setState(() => _due = d);
+              },
+            ),
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+              leading: const Icon(PhosphorIconsRegular.clockCounterClockwise),
+              title: Text(_started == null ? 'Started on (optional)' : 'Started ${dayLabel(_started!)}'),
+              subtitle: const Text('Your payment history is tracked from this date'),
+              trailing: _started == null ? null : IconButton(onPressed: () => setState(() => _started = null), icon: const Icon(Icons.close, size: 16)),
+              onTap: () async {
+                final now = DateTime.now();
+                final firstStart = DateTime(2015);
+                final raw = _started ?? now;
+                final initStart = raw.isBefore(firstStart) ? firstStart : (raw.isAfter(now) ? now : raw);
+                final d = await showDatePicker(
+                  context: context,
+                  initialDate: initStart,
+                  firstDate: firstStart,
+                  lastDate: now,
+                );
+                if (d != null) setState(() => _started = d);
               },
             ),
             Text('Remind me', style: context.text.titleSmall),
@@ -351,12 +500,46 @@ class _BillEditorState extends ConsumerState<_BillEditor> {
             Padding(
               padding: const EdgeInsets.only(top: 6, left: 2),
               child: Text(
-                'You also get a reminder on the due date, around 9 am.',
+                'You also get a reminder on the due date, around $reminderTimeText.',
                 style: context.text.bodySmall?.copyWith(color: context.colors.onSurfaceVariant),
               ),
             ),
-            const SectionHeader('Category (optional)'),
-            CategoryPicker(selectedId: _categoryId, income: false, onSelected: (c) => setState(() => _categoryId = c.id)),
+            if (widget.bill != null) ...[
+              const SizedBox(height: 8),
+              SwitchListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                title: const Text('Active reminders'),
+                subtitle: const Text('Paused bills keep history without notifications'),
+                value: _active,
+                onChanged: (v) => setState(() => _active = v),
+              ),
+            ],
+            if ((ref.watch(accountsProvider).value ?? const <Account>[]).isNotEmpty) ...[
+              const SizedBox(height: 12),
+              AccountDropdown(
+                accounts: ref.watch(accountsProvider).value ?? const <Account>[],
+                value: _accountId,
+                label: 'Paid from account (optional)',
+                onChanged: (v) => setState(() => _accountId = v),
+              ),
+            ],
+            const SizedBox(height: 12),
+            TextField(
+              controller: _note,
+              textCapitalization: TextCapitalization.sentences,
+              decoration: const InputDecoration(
+                labelText: 'Notes (optional)',
+                prefixIcon: Icon(PhosphorIconsRegular.notePencil),
+              ),
+            ),
+            const SizedBox(height: 12),
+            CategoryField(
+              selectedId: _categoryId,
+              income: false,
+              placeholder: 'Category (optional)',
+              onSelected: (c) => setState(() => _categoryId = c.id),
+              onCleared: () => setState(() => _categoryId = null),
+            ),
             const SizedBox(height: 20),
             ListenableBuilder(
               listenable: _name,

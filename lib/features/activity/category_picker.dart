@@ -5,8 +5,7 @@ import '../../data/db/database.dart';
 import '../../providers.dart';
 import '../../ui/widgets.dart';
 
-/// Grid of category badges. Shows income or expense categories first
-/// depending on [income], with the other kind available below.
+/// Grid of category badges filtered for [income] vs expense (excluding Transfers).
 class CategoryPicker extends ConsumerWidget {
   const CategoryPicker({super.key, required this.selectedId, required this.income, required this.onSelected});
 
@@ -17,7 +16,9 @@ class CategoryPicker extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final cats = ref.watch(categoriesProvider).value ?? const [];
-    final primary = cats.where((c) => c.isIncome == income || c.name == 'Transfers').toList();
+    final primary = cats
+        .where((c) => c.isIncome == income && c.seedName != 'Transfers' && c.name != 'Transfers')
+        .toList();
     return GridView.builder(
       shrinkWrap: true,
       physics: const NeverScrollableScrollPhysics(),
@@ -65,3 +66,22 @@ class CategoryPicker extends ConsumerWidget {
     );
   }
 }
+
+/// Asks whether recategorising a merchant should apply only to this transaction
+/// or also teach an automatic rule for future [merchant] transactions.
+Future<bool?> askLearnCategoryRule(
+  BuildContext context, {
+  required String merchant,
+  required String categoryName,
+}) => showDialog<bool>(
+  context: context,
+  builder: (c) => AlertDialog(
+    title: Text('Move to $categoryName?'),
+    content: Text('Do you want to apply "$categoryName" only to this transaction, or always for "$merchant"?'),
+    actions: [
+      TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+      TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Only this')),
+      FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Always')),
+    ],
+  ),
+);

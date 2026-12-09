@@ -4,15 +4,28 @@ import 'package:go_router/go_router.dart';
 
 import '../../core/format.dart';
 import '../../core/theme/icons.dart';
-import '../../core/theme/palette.dart';
 import '../../data/db/database.dart';
 import '../../data/db/extras.dart';
 import '../../providers.dart';
 import '../../providers_extra.dart';
 import '../../ui/amount_field.dart';
 import '../../ui/widgets.dart';
-import '../bills/bill_schedule.dart';
 import '../settings/manage_widgets.dart';
+
+/// Whether account balances are shown. Hidden every time the app starts;
+/// the eye icon on the Home card reveals them.
+class BalancesVisible extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  void toggle() => state = !state;
+  void hide() => state = false;
+  void show() => state = true;
+}
+
+final balancesVisibleProvider = NotifierProvider<BalancesVisible, bool>(BalancesVisible.new);
+
+const hiddenAmount = '••••••';
 
 /// "Balance as of 2 days ago" — the balance stated by the account's latest message.
 String balanceAsOf(Account a) {
@@ -22,7 +35,15 @@ String balanceAsOf(Account a) {
 
 /// Lets the user type a balance (or clear it). Returns when done.
 Future<void> showBalanceDialog(BuildContext context, WidgetRef ref, Account a) async {
-  final ctrl = TextEditingController(text: a.balanceMinor == null ? '' : plainAmount(a.balanceMinor!, a.currency));
+  final visible = ref.read(balancesVisibleProvider);
+  if (!visible && a.balanceMinor != null) {
+    // Never show (or let anyone edit blind) a balance that is hidden.
+    _hint(context);
+    return;
+  }
+  final ctrl = TextEditingController(
+    text: a.balanceMinor == null || !visible ? '' : plainAmount(a.balanceMinor!, a.currency),
+  );
   final db = ref.read(databaseProvider);
   await showDialog<void>(
     context: context,
@@ -68,9 +89,15 @@ Future<void> showBalanceDialog(BuildContext context, WidgetRef ref, Account a) a
       ],
     ),
   );
+  ctrl.dispose();
 }
 
-/// Dashboard card: every account's balance as per its last message.
+void _hint(BuildContext context) => ScaffoldMessenger.of(context)
+  ..hideCurrentSnackBar()
+  ..showSnackBar(const SnackBar(content: Text('Balances are hidden. Tap the eye icon to show them.'), duration: Duration(seconds: 2)));
+
+/// Dashboard card: every account's balance as per its last message. Amounts
+/// stay hidden until the eye icon is tapped.
 class BalancesCard extends ConsumerWidget {
   const BalancesCard({super.key});
 
@@ -78,23 +105,60 @@ class BalancesCard extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final accounts = (ref.watch(accountsProvider).value ?? const <Account>[]).where((a) => a.balanceMinor != null).toList();
     if (accounts.isEmpty) return const SizedBox.shrink();
+    final visible = ref.watch(balancesVisibleProvider);
     final totals = balanceTotals(accounts);
+    final creditCards = accounts
+        .where((a) => !a.archived && a.kind == AccountKind.creditCard && a.currency == Currencies.home)
+        .toList();
+    String shown(int minor, {String? currency, bool decimals = false}) =>
+        visible ? money(minor, currency: currency, forceDecimals: decimals) : hiddenAmount;
     return Padding(
       padding: const EdgeInsets.only(bottom: 20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          SectionHeader('Account balances', action: 'Manage', onAction: () => context.push('/settings/accounts')),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 0, 0, 0),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text('Account balances', style: context.text.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                ),
+                IconButton(
+                  tooltip: visible ? 'Hide balances' : 'Show balances',
+                  onPressed: () => ref.read(balancesVisibleProvider.notifier).toggle(),
+                  icon: Icon(visible ? PhosphorIconsRegular.eyeSlash : PhosphorIconsRegular.eye, size: 22),
+                ),
+                TextButton(onPressed: () => context.push('/settings/accounts'), child: const Text('Manage')),
+              ],
+            ),
+          ),
           AppCard(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
             child: Column(
               children: [
-                if (accounts.where((a) => a.kind != AccountKind.creditCard).length > 1)
+                if (totals.counted > 1)
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     dense: true,
                     title: const Text('Total across accounts'),
-                    trailing: Text(money(totals.total), style: context.text.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
+                    trailing: Text(
+                      shown(totals.total),
+                      style: context.text.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                if (creditCards.isNotEmpty)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: Text(
+                      creditCards.length == 1 ? 'Credit card balance' : 'Credit card balances',
+                      style: context.text.bodyMedium?.copyWith(color: context.colors.onSurfaceVariant),
+                    ),
+                    trailing: Text(
+                      shown(creditCards.fold<int>(0, (s, a) => s + (a.balanceMinor ?? 0))),
+                      style: context.text.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                    ),
                   ),
                 for (final a in accounts)
                   ListTile(
@@ -103,53 +167,11 @@ class BalancesCard extends ConsumerWidget {
                     title: Text(accountLabel(a), maxLines: 1, overflow: TextOverflow.ellipsis),
                     subtitle: Text(balanceAsOf(a), style: context.text.bodySmall?.copyWith(color: context.colors.onSurfaceVariant)),
                     trailing: Text(
-                      money(a.balanceMinor!, currency: a.currency, forceDecimals: true),
+                      shown(a.balanceMinor!, currency: a.currency, decimals: true),
                       style: context.text.titleSmall?.copyWith(fontWeight: FontWeight.w700),
                     ),
-                    onTap: () => showBalanceDialog(context, ref, a),
-                  ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// Dashboard card: bills due soon or overdue.
-class UpcomingBillsCard extends ConsumerWidget {
-  const UpcomingBillsCard({super.key});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final today = DateTime.now();
-    final bills = (ref.watch(billsProvider).value ?? const <Bill>[])
-        .where((b) => b.active && daysUntil(b.nextDue, today) <= 7)
-        .take(3)
-        .toList();
-    if (bills.isEmpty) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SectionHeader('Coming up', action: 'All bills', onAction: () => context.push('/bills')),
-          AppCard(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-            child: Column(
-              children: [
-                for (final b in bills)
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: Icon(
-                      PhosphorIconsFill.bellRinging,
-                      color: daysUntil(b.nextDue, today) < 0 ? Palette.coral : Palette.amber,
-                    ),
-                    title: Text(b.name),
-                    subtitle: Text(dueLabel(b.nextDue, today)),
-                    trailing: b.amountMinor > 0 ? Text(money(b.amountMinor, currency: b.currency)) : null,
-                    onTap: () => context.push('/bills'),
+                    // While hidden, a tap never reveals anything: only the eye does.
+                    onTap: () => visible ? showBalanceDialog(context, ref, a) : _hint(context),
                   ),
               ],
             ),

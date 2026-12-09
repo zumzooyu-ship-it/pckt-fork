@@ -66,6 +66,11 @@ class DataExport {
     'type',
     'settled_amount',
     'your_share',
+    // Added with CSV import; appended so older column positions still hold.
+    // They let an export be re-imported with transfer legs paired again.
+    'id',
+    'transfer_pair_id',
+    'repayment_links',
   ];
 
   // ------------------------------------------------------------------ CSV
@@ -80,6 +85,10 @@ class DataExport {
     final sources = <int, Set<String>>{};
     for (final m in await (db.select(db.rawMessages)..where((m) => m.transactionId.isNotNull())).get()) {
       sources.putIfAbsent(m.transactionId!, () => <String>{}).add(m.source.name);
+    }
+    final linksByPayment = <int, List<TxnLink>>{};
+    for (final l in await db.select(db.txnLinks).get()) {
+      linksByPayment.putIfAbsent(l.paymentId, () => <TxnLink>[]).add(l);
     }
     final txns = await (db.select(
       db.transactions,
@@ -116,6 +125,11 @@ class DataExport {
           t.linkedMinor > 0 && t.direction == TxnDirection.debit && !t.isTransfer
               ? plainAmount(t.amountMinor - t.linkedMinor, t.currency)
               : '',
+          '${t.id}',
+          t.transferPairId == null ? '' : '${t.transferPairId}',
+          (linksByPayment[t.id] ?? const <TxnLink>[])
+              .map((l) => '${l.receivedId}:${plainAmount(l.amountMinor, t.currency)}')
+              .join(';'),
         ],
     ];
     return encodeCsv(rows);

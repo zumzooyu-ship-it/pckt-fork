@@ -235,6 +235,7 @@ class _LinkPicker extends ConsumerWidget {
         ],
       ),
     );
+    ctrl.dispose();
     if (minor == null || !context.mounted) return;
     final error = await ref
         .read(databaseProvider)

@@ -46,6 +46,17 @@ DateTime advanceDue(DateTime due, String frequency) => switch (frequency) {
   _ => dateOnly(due),
 };
 
+/// The due date before [due] (inverse of [advanceDue]).
+DateTime retreatDue(DateTime due, String frequency) => switch (frequency) {
+  'weekly' => DateTime(due.year, due.month, due.day - 7),
+  'biweekly' => DateTime(due.year, due.month, due.day - 14),
+  'monthly' => addMonthsClamped(due, -1),
+  'quarterly' => addMonthsClamped(due, -3),
+  'halfyearly' => addMonthsClamped(due, -6),
+  'yearly' => addMonthsClamped(due, -12),
+  _ => dateOnly(due),
+};
+
 /// Whole days from [today] to [due] (negative when overdue).
 int daysUntil(DateTime due, DateTime today) => dateOnly(due).difference(dateOnly(today)).inDays;
 

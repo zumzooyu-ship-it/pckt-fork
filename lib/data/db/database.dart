@@ -45,7 +45,7 @@ extension TxnMoney on Transaction {
 }
 
 @DriftDatabase(
-  tables: [Accounts, Categories, Transactions, RawMessages, MerchantRules, Budgets, ParserTemplates, TxnLinks, Bills],
+  tables: [Accounts, Categories, Transactions, RawMessages, MerchantRules, Budgets, ParserTemplates, TxnLinks, Bills, BillPayments],
 )
 class AppDatabase extends _$AppDatabase {
   /// Without an [executor], opens the SQLCipher-encrypted `pckt.sqlite`
@@ -56,7 +56,7 @@ class AppDatabase extends _$AppDatabase {
   static const protectedCategories = {'Transfers', 'Other'};
 
   @override
-  int get schemaVersion => 5;
+  int get schemaVersion => 6;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -100,6 +100,11 @@ class AppDatabase extends _$AppDatabase {
         await m.createTable(parserTemplates);
         await m.createTable(txnLinks);
         await m.createTable(bills);
+      }
+      // v6: a payment history per bill / subscription.
+      if (from < 6) {
+        if (from >= 5) await _addColumnIfMissing(m, bills, bills.startedOn);
+        await m.createTable(billPayments);
       }
     },
     beforeOpen: (details) async {
@@ -283,6 +288,24 @@ class AppDatabase extends _$AppDatabase {
 
   Future<List<MerchantRule>> allMerchantRules() => select(merchantRules).get();
 
+  Stream<List<MerchantRule>> watchMerchantRules() =>
+      (select(merchantRules)..orderBy([(r) => OrderingTerm.asc(r.pattern)])).watch();
+
+  Future<void> deleteMerchantRule(int id) => (delete(merchantRules)..where((r) => r.id.equals(id))).go();
+
+  Future<void> _syncBillsLastPaid(Iterable<int> billIds) async {
+    for (final bid in billIds.toSet()) {
+      final latest = await (select(billPayments)
+            ..where((p) => p.billId.equals(bid))
+            ..orderBy([(p) => OrderingTerm.desc(p.paidAt)])
+            ..limit(1))
+          .getSingleOrNull();
+      await (update(bills)..where((b) => b.id.equals(bid))).write(
+        BillsCompanion(lastPaidAt: Value(latest?.paidAt)),
+      );
+    }
+  }
+
   // ---------------------------------------------------------------- writes
 
   Future<void> setCategory(int txnId, int? categoryId, {String? learnPattern}) => transaction(() async {
@@ -305,10 +328,16 @@ class AppDatabase extends _$AppDatabase {
   });
 
   Future<void> deleteTxn(int id) => transaction(() async {
-    // Other end of a transfer pair, and anything this was linked to.
+    // Other end of a transfer pair, duplicate markers, and anything this was linked to.
     await (update(transactions)..where((t) => t.transferPairId.equals(id))).write(
       const TransactionsCompanion(transferPairId: Value(null)),
     );
+    await (update(transactions)..where((t) => t.duplicateOfId.equals(id))).write(
+      const TransactionsCompanion(duplicateOfId: Value(null)),
+    );
+    final affectedBills = [
+      for (final p in await (select(billPayments)..where((p) => p.transactionId.equals(id))).get()) p.billId,
+    ];
     final linked = await (select(txnLinks)..where((l) => l.paymentId.equals(id) | l.receivedId.equals(id))).get();
     await (delete(txnLinks)..where((l) => l.paymentId.equals(id) | l.receivedId.equals(id))).go();
     for (final l in linked) {
@@ -324,17 +353,62 @@ class AppDatabase extends _$AppDatabase {
       ),
     );
     await (delete(transactions)..where((t) => t.id.equals(id))).go();
+    await _syncBillsLastPaid(affectedBills);
   });
 
   /// User confirmed [fromId] is the same payment as [intoId].
   Future<void> mergeInto(int fromId, int intoId) => transaction(() async {
+    if (fromId == intoId) return;
+    final fromTxn = await txnById(fromId);
+    final intoTxn = await txnById(intoId);
     await (update(rawMessages)..where((m) => m.transactionId.equals(fromId))).write(
       RawMessagesCompanion(transactionId: Value(intoId), parseStatus: const Value(ParseStatus.merged)),
     );
+    await (update(transactions)..where((t) => t.transferPairId.equals(fromId))).write(
+      const TransactionsCompanion(transferPairId: Value(null)),
+    );
+    await (update(transactions)..where((t) => t.duplicateOfId.equals(fromId))).write(
+      const TransactionsCompanion(duplicateOfId: Value(null)),
+    );
+    // Transfer repayment links when compatible, otherwise drop and recompute.
+    final links = await (select(txnLinks)..where((l) => l.paymentId.equals(fromId) | l.receivedId.equals(fromId))).get();
+    final touchedLinkTxns = <int>{intoId};
+    for (final l in links) {
+      final otherId = l.paymentId == fromId ? l.receivedId : l.paymentId;
+      touchedLinkTxns.add(otherId);
+      final canMove = intoTxn != null &&
+          !intoTxn.isTransfer &&
+          otherId != intoId &&
+          ((l.paymentId == fromId && intoTxn.direction == TxnDirection.debit) ||
+              (l.receivedId == fromId && intoTxn.direction == TxnDirection.credit));
+      if (canMove) {
+        await (update(txnLinks)..where((x) => x.id.equals(l.id))).write(
+          l.paymentId == fromId
+              ? TxnLinksCompanion(paymentId: Value(intoId))
+              : TxnLinksCompanion(receivedId: Value(intoId)),
+        );
+      } else {
+        await (delete(txnLinks)..where((x) => x.id.equals(l.id))).go();
+      }
+    }
+    await (update(billPayments)..where((p) => p.transactionId.equals(fromId))).write(
+      BillPaymentsCompanion(transactionId: Value(intoId)),
+    );
     await (delete(transactions)..where((t) => t.id.equals(fromId))).go();
-    await (update(
-      transactions,
-    )..where((t) => t.id.equals(intoId))).write(const TransactionsCompanion(status: Value(TxnStatus.confirmed)));
+    final keepNote = intoTxn != null &&
+        (intoTxn.note == null || intoTxn.note!.trim().isEmpty) &&
+        fromTxn?.note != null &&
+        fromTxn!.note!.trim().isNotEmpty;
+    await (update(transactions)..where((t) => t.id.equals(intoId))).write(
+      TransactionsCompanion(
+        status: const Value(TxnStatus.confirmed),
+        duplicateOfId: const Value(null),
+        note: keepNote ? Value(fromTxn.note) : const Value.absent(),
+      ),
+    );
+    for (final tid in touchedLinkTxns) {
+      await recomputeLinked(tid);
+    }
   });
 
   Future<void> confirm(int id) => (update(transactions)..where((t) => t.id.equals(id))).write(
@@ -360,6 +434,15 @@ class AppDatabase extends _$AppDatabase {
     int? accountId,
     String? note,
   }) => transaction(() async {
+    // The payment mode follows the account the user picked: a bank account
+    // never turns into "Cash"; cash only when the Cash account is chosen.
+    final acct = accountId == null ? null : await (select(accounts)..where((a) => a.id.equals(accountId))).getSingleOrNull();
+    final mode = switch (acct?.kind) {
+      AccountKind.cash => PaymentMode.cash,
+      AccountKind.creditCard => PaymentMode.card,
+      AccountKind.wallet => PaymentMode.wallet,
+      _ => PaymentMode.other,
+    };
     final id = await into(transactions).insert(
       TransactionsCompanion.insert(
         amountMinor: amountMinor,
@@ -372,7 +455,7 @@ class AppDatabase extends _$AppDatabase {
         categoryId: Value(categoryId),
         accountId: Value(accountId),
         note: Value(note),
-        mode: PaymentMode.cash,
+        mode: mode,
         status: TxnStatus.confirmed,
         categoryLocked: const Value(true),
       ),
@@ -419,27 +502,71 @@ class AppDatabase extends _$AppDatabase {
     required int? accountId,
     required String? note,
     Value<int?> categoryId = const Value.absent(),
-  }) => (update(transactions)..where((t) => t.id.equals(id))).write(
-    TransactionsCompanion(
-      amountMinor: Value(amountMinor),
-      currency: currency,
-      convertedMinor: convertedMinor,
-      convertedCurrency: convertedCurrency,
-      direction: Value(direction),
-      occurredAt: Value(occurredAt),
-      merchant: Value(merchant),
-      accountId: Value(accountId),
-      note: Value(note),
-      categoryId: categoryId,
-    ),
-  );
+  }) => transaction(() async {
+    final before = await txnById(id);
+    final acct = accountId == null ? null : await (select(accounts)..where((a) => a.id.equals(accountId))).getSingleOrNull();
+    final newMode = acct?.kind == AccountKind.cash
+        ? const Value(PaymentMode.cash)
+        : (before?.mode == PaymentMode.cash ? const Value(PaymentMode.other) : const Value<PaymentMode>.absent());
+    await (update(transactions)..where((t) => t.id.equals(id))).write(
+      TransactionsCompanion(
+        amountMinor: Value(amountMinor),
+        currency: currency,
+        convertedMinor: convertedMinor,
+        convertedCurrency: convertedCurrency,
+        direction: Value(direction),
+        occurredAt: Value(occurredAt),
+        merchant: Value(merchant),
+        accountId: Value(accountId),
+        note: Value(note),
+        categoryId: categoryId,
+        mode: newMode,
+      ),
+    );
+    // If direction flipped, any repayment links on this transaction are no longer valid.
+    if (before != null && before.direction != direction) {
+      final links = await (select(txnLinks)..where((l) => l.paymentId.equals(id) | l.receivedId.equals(id))).get();
+      if (links.isNotEmpty) {
+        await (delete(txnLinks)..where((l) => l.paymentId.equals(id) | l.receivedId.equals(id))).go();
+        for (final l in links) {
+          await recomputeLinked(l.paymentId);
+          await recomputeLinked(l.receivedId);
+        }
+      }
+    }
+    // Keep any linked bill payment record in step with the edited amount and date.
+    await syncBillPaymentsForTxn(id);
+  });
+
+  /// Keeps bill payment records referencing [txnId] aligned with the
+  /// transaction's currency, conversion, amount and date.
+  Future<void> syncBillPaymentsForTxn(int txnId) async {
+    final linkedPayments = await (select(billPayments)..where((p) => p.transactionId.equals(txnId))).get();
+    if (linkedPayments.isEmpty) return;
+    final txn = await txnById(txnId);
+    if (txn == null) return;
+    for (final p in linkedPayments) {
+      final b = await (select(bills)..where((x) => x.id.equals(p.billId))).getSingleOrNull();
+      final resolvedMinor = b == null
+          ? txn.amountMinor
+          : (txn.currency == b.currency
+              ? txn.amountMinor
+              : (txn.convertedCurrency == b.currency ? (txn.convertedMinor ?? 0) : 0));
+      await (update(billPayments)..where((x) => x.id.equals(p.id))).write(
+        BillPaymentsCompanion(amountMinor: Value(resolvedMinor), paidAt: Value(txn.occurredAt)),
+      );
+    }
+    await _syncBillsLastPaid(linkedPayments.map((p) => p.billId));
+  }
 
   /// Records what a foreign transaction came to in [currency] (normally
   /// the home currency), or clears it with a null [minor].
-  Future<void> setConversion(int id, {required int? minor, required String currency}) =>
-      (update(transactions)..where((t) => t.id.equals(id))).write(
-        TransactionsCompanion(convertedMinor: Value(minor), convertedCurrency: Value(minor == null ? null : currency)),
-      );
+  Future<void> setConversion(int id, {required int? minor, required String currency}) => transaction(() async {
+    await (update(transactions)..where((t) => t.id.equals(id))).write(
+      TransactionsCompanion(convertedMinor: Value(minor), convertedCurrency: Value(minor == null ? null : currency)),
+    );
+    await syncBillPaymentsForTxn(id);
+  });
 
   /// Renames every transaction from merchant [from] (case-insensitive) to
   /// [to] and carries the learned category rule over, so future messages
@@ -574,9 +701,15 @@ class AppDatabase extends _$AppDatabase {
     await (delete(categories)..where((c) => c.id.equals(id))).go();
   });
 
-  /// Wipes all imported data (keeps categories, accounts and learned rules).
+  /// Wipes all imported data (keeps categories, accounts and learned rules,
+  /// and clears SMS-derived balances).
   Future<void> resetImported() => transaction(() async {
+    final billIds = [for (final b in await select(bills).get()) b.id];
     await delete(rawMessages).go();
     await delete(transactions).go();
+    await _syncBillsLastPaid(billIds);
+    await (update(accounts)..where((a) => a.balanceManual.equals(false))).write(
+      const AccountsCompanion(balanceMinor: Value(null), balanceAt: Value(null)),
+    );
   });
 }

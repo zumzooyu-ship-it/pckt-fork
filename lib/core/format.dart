@@ -24,7 +24,8 @@ String dayLabel(DateTime d) {
   final diff = today.difference(day).inDays;
   if (diff == 0) return 'Today';
   if (diff == 1) return 'Yesterday';
-  if (diff < 7) return DateFormat('EEEE').format(d);
+  if (diff == -1) return 'Tomorrow';
+  if (diff > 1 && diff < 7) return DateFormat('EEEE').format(d);
   return DateFormat(d.year == now.year ? 'EEE, d MMM' : 'd MMM yyyy').format(d);
 }
 
@@ -38,3 +39,17 @@ String relativeTime(DateTime d) {
 
 DateTime monthStart(DateTime d) => DateTime(d.year, d.month);
 DateTime nextMonth(DateTime d) => DateTime(d.year, d.month + 1);
+
+final _tagRe = RegExp(r'(?:^|\s)(#[A-Za-z0-9_]{2,32})');
+
+/// Unique `#tags` found in a transaction note, in lowercase form.
+List<String> extractTags(String? text) {
+  if (text == null || text.isEmpty) return const [];
+  final seen = <String>{};
+  final out = <String>[];
+  for (final m in _tagRe.allMatches(text)) {
+    final tag = m.group(1)!.toLowerCase();
+    if (seen.add(tag)) out.add(tag);
+  }
+  return out;
+}

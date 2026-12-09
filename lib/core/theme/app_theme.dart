@@ -56,6 +56,7 @@ abstract final class AppTheme {
     );
 
     final base = brightness == Brightness.dark ? ThemeData.dark() : ThemeData.light();
+    GoogleFonts.config.allowRuntimeFetching = false;
     final body = GoogleFonts.interTextTheme(base.textTheme);
     final display = GoogleFonts.manropeTextTheme(base.textTheme);
     final text = body

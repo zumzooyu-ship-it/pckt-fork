@@ -9,6 +9,7 @@ import '../../data/db/database.dart';
 import '../../providers.dart';
 import '../../ui/amount_field.dart';
 import '../../ui/widgets.dart';
+import '../insights/spending_breakdown_screen.dart';
 import '../stats.dart';
 import 'budget_math.dart';
 import 'budget_providers.dart';
@@ -19,11 +20,12 @@ class BudgetsScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    ref.watch(homeCurrencyProvider);
     final month = ref.watch(selectedMonthProvider);
+    final monthCtrl = ref.read(selectedMonthProvider.notifier);
     final budgets = ref.watch(budgetsProvider).value ?? const <Budget>[];
     final progress = ref.watch(budgetProgressProvider).value ?? const <BudgetProgress>[];
     final cats = ref.watch(categoriesProvider).value ?? const <Category>[];
-    final alertsOn = ref.watch(budgetAlertsProvider);
 
     final overallBudget = budgets.firstWhereOrNull((b) => b.categoryId == null);
     final overall = progress.firstWhereOrNull((p) => p.isOverall);
@@ -40,7 +42,32 @@ class BudgetsScreen extends ConsumerWidget {
     final available = cats.where((c) => !c.isIncome && !budgeted.contains(c.id) && c.name != 'Transfers').toList();
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Budgets')),
+      appBar: AppBar(
+        title: const Text('Budgets'),
+        actions: [
+          IconButton(
+            tooltip: 'Previous month',
+            onPressed: () => monthCtrl.shift(-1),
+            icon: const Icon(PhosphorIconsBold.caretLeft, size: 18),
+          ),
+          InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: () async {
+              final picked = await showMonthYearPickerSheet(context, month);
+              if (picked != null) monthCtrl.setMonth(picked);
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+              child: Text('${monthShort(month)} ${month.year}', style: context.text.titleSmall),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Next month',
+            onPressed: monthCtrl.isCurrent ? null : () => monthCtrl.shift(1),
+            icon: const Icon(PhosphorIconsBold.caretRight, size: 18),
+          ),
+        ],
+      ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 4, 16, 40),
         children: [
@@ -107,16 +134,12 @@ class BudgetsScreen extends ConsumerWidget {
                     onTap: () => showBudgetEditor(context, ref, category: c, existing: b),
                   ),
                 ),
-          const SizedBox(height: 20),
-          const SectionHeader('Alerts'),
-          AppCard(
-            padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 4),
-            child: SwitchListTile(
-              value: alertsOn,
-              onChanged: (v) => ref.read(budgetAlertsProvider.notifier).setEnabled(v),
-              secondary: const Icon(PhosphorIconsRegular.bellRinging),
-              title: const Text('Budget alerts'),
-              subtitle: const Text('Notify me at 80% and when a budget is exceeded'),
+          const SizedBox(height: 16),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: Text(
+              'Budget alert thresholds (80% & 100%) can be configured under Settings → Notifications.',
+              style: context.text.bodySmall?.copyWith(color: context.colors.onSurfaceVariant),
             ),
           ),
         ],
@@ -368,6 +391,29 @@ class _BudgetEditorState extends ConsumerState<_BudgetEditor> {
               ),
             ),
             if (widget.existing != null) ...[
+              if (widget.category != null) ...[
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    final m = ref.read(selectedMonthProvider);
+                    final nav = Navigator.of(context);
+                    nav.pop();
+                    nav.push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => CategoryDetailScreen(
+                          category: widget.category,
+                          range: (m, nextMonth(m)),
+                          rangeText: monthLabel(m),
+                          includeDebit: true,
+                          includeIncome: false,
+                        ),
+                      ),
+                    );
+                  },
+                  icon: const Icon(PhosphorIconsRegular.listBullets, size: 18),
+                  label: const Text('View spending this month'),
+                ),
+              ],
               const SizedBox(height: 8),
               TextButton.icon(
                 style: TextButton.styleFrom(foregroundColor: Palette.coral),

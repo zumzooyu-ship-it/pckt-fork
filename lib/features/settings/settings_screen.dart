@@ -9,10 +9,13 @@ import '../../core/theme/palette.dart';
 import '../../data/db/database.dart';
 import '../../ingestion/email/email_sync.dart';
 import '../../providers.dart';
+import '../../providers_extra.dart';
+import 'auto_backup_card.dart';
 import '../../ui/widgets.dart';
 import 'currency_tile.dart';
 import 'data_section.dart';
 import '../budgets/budget_providers.dart';
+import '../dashboard/scan_period_sheet.dart';
 import 'email_source_card.dart';
 import 'llm_status_card.dart';
 import 'sms_alerts_tile.dart';
@@ -56,13 +59,6 @@ class SettingsScreen extends ConsumerWidget {
                     trailing: const Icon(PhosphorIconsBold.caretRight, size: 16),
                     onTap: () => context.push('/budgets'),
                   ),
-                  SwitchListTile(
-                    secondary: const Icon(PhosphorIconsRegular.bellRinging),
-                    title: const Text('Budget alerts'),
-                    subtitle: const Text('Notify at 80% and 100%'),
-                    value: ref.watch(budgetAlertsProvider),
-                    onChanged: (v) => ref.read(budgetAlertsProvider.notifier).setEnabled(v),
-                  ),
                   ListTile(
                     leading: const Icon(PhosphorIconsRegular.bellRinging),
                     title: const Text('Bills & subscriptions'),
@@ -91,13 +87,16 @@ class SettingsScreen extends ConsumerWidget {
                   ListTile(
                     leading: const Icon(PhosphorIconsRegular.magicWand),
                     title: const Text('Message templates'),
-                    subtitle: const Text('Teach Pckt a bank message it missed'),
+                    subtitle: const Text('Teach Pckt a bank message or Dr/Cr rule'),
                     trailing: const Icon(PhosphorIconsBold.caretRight, size: 16),
                     onTap: () => context.push('/templates'),
                   ),
                 ],
               ),
             ),
+            const SizedBox(height: 20),
+            const SectionHeader('Notifications'),
+            const _NotificationsCard(),
             const SizedBox(height: 20),
             const SectionHeader('Appearance'),
             SegmentedButton<ThemeMode>(
@@ -128,6 +127,7 @@ class SettingsScreen extends ConsumerWidget {
                     subtitle: const Text('Messages are parsed on-device. Nothing is uploaded.'),
                   ),
                   const DataExportTiles(),
+                  const AutoBackupTiles(),
                   ListTile(
                     leading: const Icon(PhosphorIconsRegular.trash, color: Palette.coral),
                     title: const Text('Reset imported data'),
@@ -139,7 +139,7 @@ class SettingsScreen extends ConsumerWidget {
                           title: const Text('Reset imported data?'),
                           content: const Text(
                             'All transactions and parsed messages will be deleted. '
-                            'You can re-import SMS afterwards.',
+                            'Past SMS will not be re-imported automatically unless you press Scan.',
                           ),
                           actions: [
                             TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
@@ -148,9 +148,12 @@ class SettingsScreen extends ConsumerWidget {
                         ),
                       );
                       if (ok == true) {
+                        final nowMillis = DateTime.now().millisecondsSinceEpoch;
                         await ref.read(databaseProvider).resetImported();
-                        await ref.read(prefsProvider).remove(PrefKeys.smsLastSync);
-                        await ref.read(prefsProvider).remove(EmailPrefKeys.lastSync);
+                        final prefs = ref.read(prefsProvider);
+                        await prefs.setInt(PrefKeys.smsLastSync, nowMillis);
+                        await prefs.setInt(EmailPrefKeys.lastSync, nowMillis);
+                        await prefs.remove(PrefKeys.smsPendingRealtime);
                       }
                     },
                   ),
@@ -202,8 +205,8 @@ class _SmsCard extends ConsumerWidget {
                           : sync.running
                           ? 'Syncing…'
                           : sync.lastSync == null
-                          ? 'Connected'
-                          : 'Synced ${relativeTime(sync.lastSync!)}',
+                          ? 'Connected · listening for new SMS'
+                          : 'Listening for new SMS · last check ${relativeTime(sync.lastSync!)}',
                       style: context.text.bodySmall?.copyWith(color: context.colors.onSurfaceVariant),
                     ),
                   ],
@@ -241,9 +244,7 @@ class _SmsCard extends ConsumerWidget {
           if (supported && sync.enabled) ...[
             const SizedBox(height: 12),
             Text(
-              ctrl.scanFrom == null
-                  ? 'Reading all messages on this phone'
-                  : 'Reading messages since ${dayLabel(ctrl.scanFrom!)}',
+              'New bank SMS are added automatically (see below). Use Scan period below, or Scan on Home, to read past messages.',
               style: context.text.bodySmall?.copyWith(color: context.colors.onSurfaceVariant),
             ),
           ],
@@ -263,9 +264,9 @@ class _SmsCard extends ConsumerWidget {
                 else ...[
                   Expanded(
                     child: OutlinedButton.icon(
-                      onPressed: sync.running ? null : ctrl.sync,
-                      icon: const Icon(PhosphorIconsBold.arrowsClockwise, size: 18),
-                      label: const Text('Sync now'),
+                      onPressed: () => context.push('/templates'),
+                      icon: const Icon(PhosphorIconsRegular.magicWand, size: 18),
+                      label: const Text('Teach Pckt'),
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -285,17 +286,9 @@ class _SmsCard extends ConsumerWidget {
               children: [
                 Expanded(
                   child: OutlinedButton.icon(
-                    onPressed: sync.running ? null : () => _pickRangeAndScan(context, ref),
+                    onPressed: sync.running ? null : () => showScanPeriodSheet(context, ref),
                     icon: const Icon(PhosphorIconsBold.calendarBlank, size: 18),
-                    label: const Text('Scan period'),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () => context.push('/templates'),
-                    icon: const Icon(PhosphorIconsRegular.magicWand, size: 18),
-                    label: const Text('Teach Pckt'),
+                    label: const Text('Scan period manually'),
                   ),
                 ),
               ],
@@ -307,7 +300,7 @@ class _SmsCard extends ConsumerWidget {
   }
 }
 
-/// 0 = every message on the phone.
+/// 0 = every message on the phone; -1 = from now on (no historical scan).
 Future<int?> _pickRange(BuildContext context, {required String title, int? current}) => showModalBottomSheet<int>(
   context: context,
   builder: (c) => SafeArea(
@@ -319,11 +312,13 @@ Future<int?> _pickRange(BuildContext context, {required String title, int? curre
           child: Text(title, style: c.text.titleMedium),
         ),
         const SizedBox(height: 8),
-        for (final m in const [1, 3, 6, 12, 24, 0])
+        for (final m in const [-1, 1, 3, 6, 12, 24, 0])
           ListTile(
             leading: const Icon(PhosphorIconsRegular.clockCounterClockwise),
             title: Text(
-              m == 0
+              m < 0
+                  ? 'From now on (do not scan past SMS)'
+                  : m == 0
                   ? 'All messages'
                   : m == 1
                   ? 'Last month'
@@ -347,12 +342,115 @@ Future<void> _pickRangeAndConnect(BuildContext context, WidgetRef ref) async {
   if (months != null) await ref.read(smsSyncProvider.notifier).connect(months: months);
 }
 
-/// Change the scan period after the first connect, then scan again.
-Future<void> _pickRangeAndScan(BuildContext context, WidgetRef ref) async {
-  final months = await _pickRange(context, title: 'Scan messages from');
-  if (months == null) return;
-  final report = await ref.read(smsSyncProvider.notifier).rescan(months: months);
-  if (context.mounted && report != null) {
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Scanned · $report')));
+class _NotificationsCard extends ConsumerStatefulWidget {
+  const _NotificationsCard();
+
+  @override
+  ConsumerState<_NotificationsCard> createState() => _NotificationsCardState();
+}
+
+class _NotificationsCardState extends ConsumerState<_NotificationsCard> {
+  Future<bool>? _allowed;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+  }
+
+  void _refresh() {
+    final n = ref.read(txnNotificationsProvider);
+    _allowed = n.isSupported ? n.areEnabled() : Future.value(true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final txnAlerts = ref.watch(txnAddedAlertsProvider);
+    final budgetAlerts = ref.watch(budgetAlertsProvider);
+    final billReminders = ref.watch(billRemindersEnabledProvider);
+    final billHour = ref.watch(billReminderHourProvider);
+    final timeText = TimeOfDay(hour: billHour, minute: 0).format(context);
+
+    return AppCard(
+      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
+      child: Column(
+        children: [
+          FutureBuilder<bool>(
+            future: _allowed,
+            builder: (context, snap) {
+              if (snap.data != false) return const SizedBox.shrink();
+              return Container(
+                margin: const EdgeInsets.fromLTRB(8, 6, 8, 4),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: Palette.amber.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(PhosphorIconsFill.warningCircle, color: Palette.amber, size: 20),
+                    const SizedBox(width: 10),
+                    const Expanded(child: Text('Notifications are turned off for Pckt in Android settings.')),
+                    TextButton(
+                      onPressed: () async {
+                        await ref.read(txnNotificationsProvider).requestPermission();
+                        if (mounted) setState(_refresh);
+                      },
+                      child: const Text('Allow'),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+          SwitchListTile(
+            secondary: const Icon(PhosphorIconsRegular.checkCircle),
+            title: const Text('Transaction added alerts'),
+            subtitle: const Text('Notify when an expense, income or transfer is picked up automatically'),
+            value: txnAlerts,
+            onChanged: (v) async {
+              await ref.read(txnAddedAlertsProvider.notifier).set(v);
+              if (mounted) setState(_refresh);
+            },
+          ),
+          SwitchListTile(
+            secondary: const Icon(PhosphorIconsRegular.target),
+            title: const Text('Budget alerts'),
+            subtitle: const Text('Notify at 80% and 100% of a monthly limit'),
+            value: budgetAlerts,
+            onChanged: (v) async {
+              await ref.read(budgetAlertsProvider.notifier).setEnabled(v);
+              if (mounted) setState(_refresh);
+            },
+          ),
+          SwitchListTile(
+            secondary: const Icon(PhosphorIconsRegular.bellRinging),
+            title: const Text('Bill & subscription reminders'),
+            subtitle: const Text('Remind ahead of time and on the due date'),
+            value: billReminders,
+            onChanged: (v) async {
+              await ref.read(billRemindersEnabledProvider.notifier).set(v);
+              if (mounted) setState(_refresh);
+            },
+          ),
+          if (billReminders)
+            ListTile(
+              leading: const Icon(PhosphorIconsRegular.clock),
+              title: const Text('Bill reminder time'),
+              subtitle: Text('Around $timeText local time'),
+              trailing: const Icon(PhosphorIconsBold.caretRight, size: 16),
+              onTap: () async {
+                final picked = await showTimePicker(
+                  context: context,
+                  initialTime: TimeOfDay(hour: billHour, minute: 0),
+                );
+                if (picked != null) {
+                  await ref.read(billReminderHourProvider.notifier).setHour(picked.hour);
+                }
+              },
+            ),
+        ],
+      ),
+    );
   }
 }

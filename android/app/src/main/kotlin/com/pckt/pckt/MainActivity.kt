@@ -25,10 +25,12 @@ class MainActivity : FlutterFragmentActivity() {
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private var pendingPermission: MethodChannel.Result? = null
+    private var pendingNotifyPermission: MethodChannel.Result? = null
 
     /** Text shared to Pckt / pckt://ingest links not yet taken by Dart. */
     private val pendingShares = ArrayList<Map<String, Any?>>()
     private var shareChannel: MethodChannel? = null
+    private var liveChannel: MethodChannel? = null
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Apply "Hide in recent apps" before the first frame, so even the
@@ -81,7 +83,7 @@ class MainActivity : FlutterFragmentActivity() {
                     val limit = call.argument<Int>("limit") ?: 5000
                     io.execute {
                         try {
-                            val rows = readInbox(since, limit)
+                            val rows = SmsInbox.read(this, since, limit)
                             main.post { result.success(rows) }
                         } catch (e: SecurityException) {
                             main.post { result.error("PERMISSION", e.message, null) }
@@ -106,14 +108,17 @@ class MainActivity : FlutterFragmentActivity() {
                     val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
                     result.success(bm.isCharging)
                 }
-                // Android 13+: lets the model download show its progress notification.
+                // Android 13+: lets alerts & model download notifications appear.
                 "requestNotifications" -> {
-                    if (Build.VERSION.SDK_INT >= 33 &&
-                        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    if (Build.VERSION.SDK_INT < 33 ||
+                        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
                     ) {
+                        result.success(true)
+                    } else {
+                        pendingNotifyPermission?.success(false)
+                        pendingNotifyPermission = result
                         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFY_REQUEST)
                     }
-                    result.success(null)
                 }
                 "notificationsAllowed" -> result.success(
                     Build.VERSION.SDK_INT < 33 ||
@@ -132,6 +137,12 @@ class MainActivity : FlutterFragmentActivity() {
                     else -> result.notImplemented()
                 }
             }
+        }
+        // Lets SmsAlertReceiver hand an incoming SMS to the running app
+        // (SmsBackgroundIngest) instead of starting a second Flutter engine.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "pckt/live").also {
+            liveChannel = it
+            SmsBackgroundIngest.liveChannel = it
         }
         captureShare(intent)
     }
@@ -209,38 +220,18 @@ class MainActivity : FlutterFragmentActivity() {
             // Success means inbox access; RECEIVE_SMS only adds live alerts.
             pendingPermission?.success(hasSmsPermission())
             pendingPermission = null
+        } else if (requestCode == NOTIFY_REQUEST) {
+            val granted = Build.VERSION.SDK_INT < 33 ||
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            pendingNotifyPermission?.success(granted)
+            pendingNotifyPermission = null
         }
-    }
-
-    /** Inbox messages newer than [since], oldest first. */
-    private fun readInbox(since: Long, limit: Int): List<Map<String, Any?>> {
-        val out = ArrayList<Map<String, Any?>>()
-        contentResolver.query(
-            Telephony.Sms.Inbox.CONTENT_URI,
-            arrayOf(Telephony.Sms._ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
-            "${Telephony.Sms.DATE} > ?",
-            arrayOf(since.toString()),
-            "${Telephony.Sms.DATE} ASC",
-        )?.use { c ->
-            val id = c.getColumnIndexOrThrow(Telephony.Sms._ID)
-            val addr = c.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
-            val body = c.getColumnIndexOrThrow(Telephony.Sms.BODY)
-            val date = c.getColumnIndexOrThrow(Telephony.Sms.DATE)
-            while (c.moveToNext() && out.size < limit) {
-                out.add(
-                    mapOf(
-                        "id" to c.getLong(id).toString(),
-                        "address" to (c.getString(addr) ?: ""),
-                        "body" to (c.getString(body) ?: ""),
-                        "date" to c.getLong(date),
-                    )
-                )
-            }
-        }
-        return out
     }
 
     override fun onDestroy() {
+        // Only clear it if it is still ours (a new Activity may already have set its own).
+        if (SmsBackgroundIngest.liveChannel === liveChannel) SmsBackgroundIngest.liveChannel = null
+        liveChannel = null
         io.shutdown()
         super.onDestroy()
     }
@@ -248,7 +239,6 @@ class MainActivity : FlutterFragmentActivity() {
     companion object {
         private const val SMS_REQUEST = 4201
         private const val NOTIFY_REQUEST = 4202
-        const val EXTRA_FROM_ALERT = "com.pckt.pckt.FROM_ALERT"
         private const val EXTRA_HANDLED = "com.pckt.pckt.SHARE_HANDLED"
         // Must match SecurityPrefKeys.hideInRecents on the Dart side.
         private const val HIDE_IN_RECENTS_PREF = "security.hideInRecents"

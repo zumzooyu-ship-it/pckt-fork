@@ -14,7 +14,10 @@ import '../budgets/budget_math.dart';
 import '../budgets/budget_providers.dart';
 import '../recurring/recurring_detector.dart';
 import '../recurring/recurring_screen.dart';
+import '../dashboard/category_donut.dart';
 import '../stats.dart';
+import 'drilldown_sheet.dart';
+import 'spending_breakdown_screen.dart';
 
 class InsightsScreen extends ConsumerWidget {
   const InsightsScreen({super.key});
@@ -39,7 +42,7 @@ class InsightsScreen extends ConsumerWidget {
     final monthTxns = trend
         .where((v) => v.txn.occurredAt.year == month.year && v.txn.occurredAt.month == month.month)
         .toList();
-    final merchants = topMerchants(monthTxns);
+    final merchants = topMerchants(monthTxns, take: 10);
     final biggest = monthTxns
         .where((v) => v.txn.direction == TxnDirection.debit && !v.txn.isTransfer && v.txn.homeMinor != null)
         .fold<TxnView?>(null, (b, v) => b == null || v.txn.homeMinor! > b.txn.homeMinor! ? v : b);
@@ -55,7 +58,17 @@ class InsightsScreen extends ConsumerWidget {
                 const SizedBox(width: 4),
                 Expanded(child: Text('Insights', style: context.text.headlineSmall)),
                 IconButton(onPressed: () => ctrl.shift(-1), icon: const Icon(PhosphorIconsBold.caretLeft, size: 20)),
-                Text(monthShort(month), style: context.text.titleMedium),
+                InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () async {
+                    final picked = await showMonthYearPickerSheet(context, month);
+                    if (picked != null) ctrl.setMonth(picked);
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                    child: Text('${monthShort(month)} ${month.year}', style: context.text.titleMedium),
+                  ),
+                ),
                 IconButton(
                   onPressed: month == monthStart(DateTime.now()) ? null : () => ctrl.shift(1),
                   icon: const Icon(PhosphorIconsBold.caretRight, size: 20),
@@ -137,6 +150,18 @@ class InsightsScreen extends ConsumerWidget {
                       _LegendDot(color: Palette.violet, label: 'Spent'),
                       const SizedBox(width: 16),
                       _LegendDot(color: Palette.mint, label: 'Income'),
+                      Expanded(
+                        child: Align(
+                          alignment: Alignment.centerRight,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              '${monthShort(month)}: +${moneyCompact(cur.income)}  −${moneyCompact(cur.spent)}',
+                              style: context.text.labelMedium?.copyWith(fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                   const SizedBox(height: 16),
@@ -147,9 +172,71 @@ class InsightsScreen extends ConsumerWidget {
                 ],
               ),
             ),
+            const SizedBox(height: 12),
+            AppCard(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Row(
+                      children: [
+                        const Expanded(child: SizedBox.shrink()),
+                        SizedBox(width: 92, child: Text('Income', textAlign: TextAlign.end, style: context.text.labelMedium?.copyWith(color: Palette.mint))),
+                        SizedBox(width: 92, child: Text('Spent', textAlign: TextAlign.end, style: context.text.labelMedium?.copyWith(color: Palette.violet))),
+                      ],
+                    ),
+                  ),
+                  for (final m in months.reversed)
+                    _MonthTotalRow(month: m, stats: byMonth[m]!, selected: m == month),
+                ],
+              ),
+            ),
+            const SizedBox(height: 20),
+            SectionHeader(
+              'Where it went · ${monthShort(month)}',
+              action: 'Full view · periods',
+              onAction: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const SpendingBreakdownScreen())),
+            ),
+            if (cur.categories.isEmpty)
+              AppCard(
+                onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const SpendingBreakdownScreen())),
+                child: Row(
+                  children: [
+                    const Icon(PhosphorIconsFill.chartPie, color: Palette.violet),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        'No spending in ${monthLabel(month)}. Tap to view other periods (Last month, 3 months, 6 months, 1 year, All time).',
+                        style: context.text.bodySmall?.copyWith(color: context.colors.onSurfaceVariant),
+                      ),
+                    ),
+                    const Icon(PhosphorIconsBold.caretRight, size: 16),
+                  ],
+                ),
+              )
+            else
+              CategoryDonutCard(
+                onOpen: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const SpendingBreakdownScreen())),
+                stats: cur,
+                fullLegend: true,
+                onTapCategory: (c) => showTxnDrilldown(
+                  context,
+                  title: c.category?.name ?? 'Uncategorised',
+                  subtitle: monthLabel(month),
+                  txns: [
+                    for (final v in monthTxns)
+                      if (!v.txn.isTransfer &&
+                          v.txn.direction == TxnDirection.debit &&
+                          v.txn.homeMinor != null &&
+                          v.txn.categoryId == c.category?.id)
+                        v,
+                  ],
+                ),
+              ),
             if (merchants.isNotEmpty) ...[
               const SizedBox(height: 20),
-              const SectionHeader('Top merchants'),
+              SectionHeader('Top merchants · ${monthShort(month)}'),
               AppCard(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                 child: Column(
@@ -160,9 +247,79 @@ class InsightsScreen extends ConsumerWidget {
                         leading: CategoryBadge(category: m.category, size: 40),
                         title: Text(m.name, style: context.text.titleSmall),
                         subtitle: Text('${m.count} payment${m.count == 1 ? '' : 's'}'),
-                        trailing: Text(
-                          money(m.amount),
-                          style: context.text.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              money(m.amount),
+                              style: context.text.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                            ),
+                            const SizedBox(width: 6),
+                            Icon(PhosphorIconsBold.caretRight, size: 14, color: context.colors.onSurfaceVariant),
+                          ],
+                        ),
+                        onTap: () => showTxnDrilldown(
+                          context,
+                          title: m.name,
+                          subtitle: monthLabel(month),
+                          txns: [
+                            for (final v in monthTxns)
+                              if (!v.txn.isTransfer &&
+                                  v.txn.direction == TxnDirection.debit &&
+                                  v.txn.homeMinor != null &&
+                                  v.txn.merchant?.trim().toLowerCase() == m.name.trim().toLowerCase())
+                                v,
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+            if (cur.paymentModes.isNotEmpty) ...[
+              const SizedBox(height: 20),
+              SectionHeader('By payment mode · ${monthShort(month)}'),
+              AppCard(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                child: Column(
+                  children: [
+                    for (final pm in cur.paymentModes)
+                      ListTile(
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                        leading: Container(
+                          width: 40,
+                          height: 40,
+                          decoration: BoxDecoration(
+                            color: Palette.violet.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Icon(modeIcon(pm.mode), size: 20, color: Palette.violet),
+                        ),
+                        title: Text(modeLabel(pm.mode), style: context.text.titleSmall),
+                        subtitle: Text('${pm.count} payment${pm.count == 1 ? '' : 's'}'),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              money(pm.amount),
+                              style: context.text.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                            ),
+                            const SizedBox(width: 6),
+                            Icon(PhosphorIconsBold.caretRight, size: 14, color: context.colors.onSurfaceVariant),
+                          ],
+                        ),
+                        onTap: () => showTxnDrilldown(
+                          context,
+                          title: modeLabel(pm.mode),
+                          subtitle: monthLabel(month),
+                          txns: [
+                            for (final v in monthTxns)
+                              if (!v.txn.isTransfer &&
+                                  v.txn.direction == TxnDirection.debit &&
+                                  v.txn.homeMinor != null &&
+                                  v.txn.mode == pm.mode)
+                                v,
+                          ],
                         ),
                       ),
                   ],
@@ -184,6 +341,37 @@ String _budgetSummary(List<BudgetProgress>? progress) {
   final overall = progress.where((p) => p.isOverall).firstOrNull;
   if (overall != null) return '${(overall.ratio * 100).round()}% used';
   return '${progress.length} active';
+}
+
+class _MonthTotalRow extends StatelessWidget {
+  const _MonthTotalRow({required this.month, required this.stats, required this.selected});
+  final DateTime month;
+  final MonthStats stats;
+  final bool selected;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = context.text.bodyMedium?.copyWith(
+      fontWeight: selected ? FontWeight.w800 : FontWeight.w500,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 7),
+      child: Row(
+        children: [
+          Expanded(child: Text('${monthShort(month)} ${month.year}', style: style)),
+          SizedBox(
+            width: 92,
+            child: Text(money(stats.income), textAlign: TextAlign.end, style: style?.copyWith(color: Palette.mint)),
+          ),
+          SizedBox(
+            width: 92,
+            child: Text(money(stats.spent), textAlign: TextAlign.end, style: style),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _LinkTile extends StatelessWidget {

@@ -1,0 +1,154 @@
+name: Build Pckt APK
+
+# Compiles whatever is in the repo (no embedded or downloaded source), so the
+# code you push is the code you get. Run it from Actions -> "Build Pckt APK" ->
+# Run workflow, or just push to main.
+#
+# SIGNING (important for updating the app in place):
+#   Best:  add repository secrets ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
+#          ANDROID_KEY_ALIAS  (create the keystore once with scripts/make_keystore.sh).
+#          Every build is then signed with the same key and installs over the old one.
+#   Else:  a key is generated and cached. GitHub deletes caches that are unused for
+#          7 days, which would change the key and make Android refuse the update
+#          ("App not installed"). The log warns you when this fallback is used.
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FLUTTER_VERSION: "3.47.9"
+  JAVA_VERSION: "21"
+  TARGET_PLATFORM: "android-arm64"
+
+jobs:
+  build:
+    name: Build signed arm64 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version from pubspec.yaml
+        id: ver
+        run: |
+          V=$(grep -E '^version:' pubspec.yaml | head -1 | sed -E 's/version:\s*//; s/\+.*//' | tr -d ' \r')
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Building Pckt $V"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Gradle memory
+        run: |
+          mkdir -p ~/.gradle
+          cat >> ~/.gradle/gradle.properties <<'EOP'
+          org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+HeapDumpOnOutOfMemoryError
+          org.gradle.daemon=false
+          kotlin.daemon.jvmargs=-Xmx2g
+          EOP
+
+      - name: Restore fallback signing key cache
+        uses: actions/cache@v4
+        with:
+          path: ~/pckt-signing
+          key: pckt-signing-key-v1
+
+      - name: Prepare release signing
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          mkdir -p ~/pckt-signing
+          KS="$HOME/pckt-signing/pckt.jks"
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ]; then
+            echo "Using the keystore from repository secrets."
+            echo "$KS_B64" | base64 -d > "$HOME/pckt-signing/secret.jks"
+            KS="$HOME/pckt-signing/secret.jks"
+            PASS="$KS_PASS"
+            ALIAS="${KS_ALIAS:-pckt}"
+          else
+            echo "::warning::No signing secrets set. Using a cached key; if the cache expires the next APK will not install over this one. See the comment at the top of this workflow."
+            PASS="pckt-sideload-key"
+            ALIAS="pckt"
+            if [ ! -f "$KS" ]; then
+              keytool -genkeypair -keystore "$KS" -storetype PKCS12 -alias "$ALIAS" \
+                -keyalg RSA -keysize 2048 -validity 36500 \
+                -storepass "$PASS" -keypass "$PASS" \
+                -dname "CN=Pckt Sideload, OU=Dev, O=Pckt, C=IN"
+            fi
+          fi
+          {
+            echo "storePassword=$PASS"
+            echo "keyPassword=$PASS"
+            echo "keyAlias=$ALIAS"
+            echo "storeFile=$KS"
+          } > android/key.properties
+
+      - name: Packages and database code
+        run: |
+          flutter --version
+          flutter pub get
+          dart run build_runner build --delete-conflicting-outputs
+
+      - name: Static analysis (errors fail the build)
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Unit tests - parser and templates (must pass)
+        run: flutter test test/sms_parser_test.dart test/currency_parser_test.dart test/email_parser_test.dart test/templates_test.dart test/v104_features_test.dart
+
+      - name: Unit tests - database backed (live SMS, ingestion; reported, never blocks the APK)
+        continue-on-error: true
+        run: flutter test test/live_sms_test.dart test/ingestion_test.dart test/parser_regressions_test.dart test/v110_features_test.dart
+
+      - name: Build release APK
+        run: |
+          set -o pipefail
+          for attempt in 1 2; do
+            echo "=== build attempt $attempt ==="
+            if flutter build apk --release --target-platform "$TARGET_PLATFORM" --no-tree-shake-icons; then
+              break
+            fi
+            [ "$attempt" = "2" ] && exit 1
+            echo "Retrying once..."
+            sleep 15
+          done
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/pckt-v${{ steps.ver.outputs.version }}-arm64.apk"
+          ls -lh dist/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pckt-v${{ steps.ver.outputs.version }}-apk
+          path: dist/pckt-v${{ steps.ver.outputs.version }}-arm64.apk
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        continue-on-error: true
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: "Pckt v${{ steps.ver.outputs.version }}"
+          body_path: RELEASE_NOTES.md
+          files: dist/pckt-v${{ steps.ver.outputs.version }}-arm64.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

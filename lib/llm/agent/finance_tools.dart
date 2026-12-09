@@ -6,6 +6,7 @@ import 'package:intl/intl.dart';
 
 import '../../core/format.dart';
 import '../../data/db/database.dart';
+import '../../data/db/extras.dart';
 import '../../features/recurring/recurring_detector.dart';
 import '../llm_client.dart';
 import '../llm_json.dart';
@@ -122,7 +123,12 @@ class FinanceTools {
     ),
     const LlmTool(
       name: 'list_accounts',
-      description: 'Bank accounts, cards and wallets detected from messages.',
+      description: 'Bank accounts, cards and wallets detected from messages, including latest known balances.',
+      parameters: {'type': 'object', 'properties': <String, dynamic>{}},
+    ),
+    const LlmTool(
+      name: 'upcoming_bills',
+      description: 'Active bills and subscriptions tracked by the user, with due dates and amounts.',
       parameters: {'type': 'object', 'properties': <String, dynamic>{}},
     ),
     LlmTool(
@@ -168,6 +174,7 @@ class FinanceTools {
         'spending_summary' => await spendingSummary(a),
         'list_categories' => await listCategories(),
         'list_accounts' => await listAccounts(),
+        'upcoming_bills' => await upcomingBills(),
         'find_recurring' => await findRecurring(a),
         'recategorize' => await recategorize(a, confirm),
         _ => ToolOutcome({'error': 'Unknown tool ${call.name}'}, 'Unknown tool', isError: true),
@@ -333,9 +340,36 @@ class FinanceTools {
     return ToolOutcome({
       'accounts': [
         for (final a in accounts)
-          {'name': a.name, 'kind': a.kind.name, 'institution': ?a.institution, 'last4': ?a.last4},
+          {
+            'name': a.name,
+            'kind': a.kind.name,
+            'institution': ?a.institution,
+            'last4': ?a.last4,
+            if (a.balanceMinor != null) 'balance': toMajor(a.balanceMinor!, a.currency),
+            if (a.balanceMinor != null) 'balance_formatted': money(a.balanceMinor!, currency: a.currency),
+            if (a.balanceAt != null) 'balance_as_of': _day.format(a.balanceAt!),
+          },
       ],
     }, 'Checked ${accounts.length} account${accounts.length == 1 ? '' : 's'}');
+  }
+
+  Future<ToolOutcome> upcomingBills() async {
+    final all = (await db.allBills()).where((b) => b.active).toList()
+      ..sort((a, b) => a.nextDue.compareTo(b.nextDue));
+    return ToolOutcome({
+      'bills': [
+        for (final b in all)
+          {
+            'name': b.name,
+            'kind': b.isSubscription ? 'subscription' : 'bill',
+            'frequency': b.frequency,
+            'next_due': _day.format(b.nextDue),
+            if (b.amountMinor > 0) 'amount': toMajor(b.amountMinor, b.currency),
+            if (b.amountMinor > 0) 'amount_formatted': money(b.amountMinor, currency: b.currency),
+            'currency': b.currency,
+          },
+      ],
+    }, 'Checked ${all.length} bill${all.length == 1 ? '' : 's'}');
   }
 
   Future<ToolOutcome> findRecurring(Map<String, dynamic> a) async {

@@ -6,14 +6,19 @@ import '../../core/theme/icons.dart';
 
 import '../../core/format.dart';
 import '../../core/theme/palette.dart';
+import '../../data/db/database.dart';
 import '../../providers.dart';
+import '../../providers_extra.dart';
+import '../bills/mark_paid_sheet.dart';
 import '../../ui/widgets.dart';
 import '../activity/transaction_sheet.dart';
 import '../accounts/balances_card.dart';
+import '../bills/bills_home_card.dart';
 import '../budgets/budget_widgets.dart';
 import '../stats.dart';
-import 'category_donut.dart';
 import 'hero_card.dart';
+import 'scan_period_sheet.dart';
+import '../../ingestion/email/email_sync.dart';
 
 class DashboardScreen extends ConsumerWidget {
   const DashboardScreen({super.key});
@@ -29,7 +34,13 @@ class DashboardScreen extends ConsumerWidget {
       body: SafeArea(
         bottom: false,
         child: RefreshIndicator(
-          onRefresh: () => ref.read(smsSyncProvider.notifier).sync(),
+          // Pull down = latest messages only. The top-right button picks a period.
+          onRefresh: () async {
+            await Future.wait([
+              ref.read(smsSyncProvider.notifier).refreshLatest(),
+              ref.read(emailSyncProvider.notifier).syncIfDue(minInterval: const Duration(minutes: 1)),
+            ]);
+          },
           child: CustomScrollView(
             slivers: [
               SliverToBoxAdapter(
@@ -40,12 +51,39 @@ class DashboardScreen extends ConsumerWidget {
                 error: (e, _) => [SliverFillRemaining(child: Center(child: Text('$e')))],
                 data: (list) {
                   final stats = MonthStats(list, month);
+                  final now = DateTime.now();
+                  final isCurrent = month.year == now.year && month.month == now.month;
+                  final prevMonth = DateTime(month.year, month.month - 1);
+                  final trendList = ref.watch(trendTxnsProvider).value;
+                  int? prevSpent;
+                  if (trendList != null) {
+                    var sum = 0;
+                    for (final v in trendList) {
+                      final t = v.txn;
+                      if (t.isTransfer || t.direction != TxnDirection.debit) continue;
+                      if (t.occurredAt.year != prevMonth.year || t.occurredAt.month != prevMonth.month) continue;
+                      if (isCurrent && t.occurredAt.day > now.day) continue;
+                      sum += t.homeMinor ?? 0;
+                    }
+                    prevSpent = sum;
+                  }
+                  final billsById = {for (final b in ref.watch(billsProvider).value ?? const <Bill>[]) b.id: b};
+                  final billByTxn = <int, Bill>{
+                    for (final p in ref.watch(allBillPaymentsProvider).value ?? const <BillPayment>[])
+                      if (p.transactionId != null && billsById.containsKey(p.billId)) p.transactionId!: billsById[p.billId]!,
+                  };
                   return [
                     SliverPadding(
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
                       sliver: SliverList.list(
                         children: [
-                          HeroCard(stats: stats, month: month),
+                          HeroCard(
+                            stats: stats,
+                            month: month,
+                            previousSpent: prevSpent,
+                            onIncomeTap: () => context.go('/activity?filter=received'),
+                            onSpendsTap: () => context.go('/activity?filter=spent'),
+                          ),
                           const SizedBox(height: 12),
                           BudgetCard(hasSpending: stats.spent > 0),
                           if (review > 0) ...[const SizedBox(height: 12), _ReviewBanner(count: review)],
@@ -55,15 +93,10 @@ class DashboardScreen extends ConsumerWidget {
                           ],
                           if (!sync.enabled && list.isEmpty) ...[const SizedBox(height: 12), const _ConnectSmsCard()],
                           const SizedBox(height: 20),
-                          const UpcomingBillsCard(),
                           const BalancesCard(),
-                          if (stats.categories.isNotEmpty) ...[
-                            const SectionHeader('Where it went'),
-                            CategoryDonutCard(stats: stats),
-                            const SizedBox(height: 20),
-                          ],
+                          const BillsShortcutCard(),
                           SectionHeader(
-                            'Recent',
+                            'Recent transactions',
                             action: list.isEmpty ? null : 'See all',
                             onAction: () => context.go('/activity'),
                           ),
@@ -76,19 +109,23 @@ class DashboardScreen extends ConsumerWidget {
                           icon: PhosphorIconsFill.receipt,
                           title: 'Nothing here yet',
                           message:
-                              'Transactions from your bank SMS show up automatically. You can also add one with +.',
+                              'New bank SMS alerts appear automatically. Tap the top-right Scan button to scan a past period, or + to add manually.',
                         ),
                       )
                     else
                       SliverPadding(
                         padding: const EdgeInsets.symmetric(horizontal: 8),
                         sliver: SliverList.builder(
-                          itemCount: list.length.clamp(0, 8),
-                          itemBuilder: (_, i) => TransactionTile(
-                            view: list[i],
-                            showDate: true,
-                            onTap: () => showTransactionSheet(context, list[i].txn.id),
-                          ),
+                          itemCount: list.length.clamp(0, 12),
+                          itemBuilder: (_, i) {
+                            final bill = billByTxn[list[i].txn.id];
+                            return TransactionTile(
+                              view: list[i],
+                              showDate: true,
+                              billLabel: bill == null ? null : '${bill.isSubscription ? 'Sub' : 'Bill'} · ${bill.name}',
+                              onTap: () => showTransactionSheet(context, list[i].txn.id),
+                            );
+                          },
                         ),
                       ),
                     const SliverToBoxAdapter(child: SizedBox(height: 100)),
@@ -123,7 +160,40 @@ class _Header extends ConsumerWidget {
               children: [
                 Text(_greeting(), style: context.text.bodyMedium?.copyWith(color: context.colors.onSurfaceVariant)),
                 const SizedBox(height: 2),
-                Row(children: [Text(monthLabel(month), style: context.text.headlineSmall)]),
+                Row(
+                  children: [
+                    Flexible(
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: () async {
+                          final picked = await showMonthYearPickerSheet(context, month);
+                          if (picked != null) ctrl.setMonth(picked);
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 2),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Flexible(
+                                child: Text(monthLabel(month), style: context.text.headlineSmall, overflow: TextOverflow.ellipsis),
+                              ),
+                              const SizedBox(width: 4),
+                              Icon(PhosphorIconsBold.caretDown, size: 16, color: context.colors.onSurfaceVariant),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (!isCurrent) ...[
+                      const SizedBox(width: 8),
+                      ActionChip(
+                        visualDensity: VisualDensity.compact,
+                        label: const Text('Current'),
+                        onPressed: () => ref.invalidate(selectedMonthProvider),
+                      ),
+                    ],
+                  ],
+                ),
               ],
             ),
           ),
@@ -178,8 +248,8 @@ class _SyncButtonState extends ConsumerState<_SyncButton> with SingleTickerProvi
 
   @override
   Widget build(BuildContext context) => IconButton.filledTonal(
-    tooltip: 'Sync SMS',
-    onPressed: widget.syncing ? null : () => ref.read(smsSyncProvider.notifier).sync(),
+    tooltip: 'Scan messages',
+    onPressed: widget.syncing ? null : () => showScanPeriodSheet(context, ref),
     icon: RotationTransition(turns: _spin, child: const Icon(PhosphorIconsBold.arrowsClockwise, size: 20)),
   );
 }

@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 import 'core/theme/app_theme.dart';
 import 'features/activity/activity_screen.dart';
 import 'features/assistant/assistant_screen.dart';
+import 'features/bills/bill_detail_screen.dart';
 import 'features/bills/bills_screen.dart';
 import 'features/budgets/budgets_screen.dart';
 import 'features/templates/templates_screen.dart';
@@ -46,6 +47,10 @@ final _routerProvider = Provider<GoRouter>((ref) {
       GoRoute(path: '/llm', builder: (_, _) => const LlmSettingsScreen()),
       GoRoute(path: '/budgets', builder: (_, _) => const BudgetsScreen()),
       GoRoute(path: '/bills', builder: (_, _) => const BillsScreen()),
+      GoRoute(
+        path: '/bills/:id',
+        builder: (_, s) => BillDetailScreen(billId: int.tryParse(s.pathParameters['id'] ?? '') ?? 0),
+      ),
       GoRoute(path: '/templates', builder: (_, _) => const TemplatesScreen()),
       GoRoute(path: '/recurring', builder: (_, _) => const RecurringScreen()),
       GoRoute(path: '/settings/accounts', builder: (_, _) => const AccountsScreen()),
@@ -60,7 +65,12 @@ final _routerProvider = Provider<GoRouter>((ref) {
             routes: [
               GoRoute(
                 path: '/activity',
-                builder: (_, s) => ActivityScreen(initialFilter: s.uri.queryParameters['filter']),
+                builder: (_, s) => ActivityScreen(
+                  initialFilter: s.uri.queryParameters['filter'],
+                  initialAccountId: int.tryParse(s.uri.queryParameters['account'] ?? ''),
+                  initialCategoryId: int.tryParse(s.uri.queryParameters['category'] ?? ''),
+                  initialQuery: s.uri.queryParameters['q'],
+                ),
               ),
             ],
           ),

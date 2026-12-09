@@ -35,6 +35,7 @@ TxnView txn(
     status: TxnStatus.confirmed,
     isTransfer: transfer,
     categoryLocked: false,
+    linkedMinor: 0,
     createdAt: at,
   ),
   category,

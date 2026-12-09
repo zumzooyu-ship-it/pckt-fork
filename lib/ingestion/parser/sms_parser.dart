@@ -58,7 +58,7 @@ class SmsParser implements MessageParser {
   /// Group 1 is the currency marker, group 2 the amount.
   static final _currencyAmount = RegExp('$currencyTokenPattern\\s*$amountPattern');
   static final _verbAmount = RegExp(
-    r'(?:debited|credited|deducted|withdrawn|spent|paid|sent|received)\s+(?:by|for|with|of)?\s*'
+    r'(?:debited|credited|deducted|withdrawn|spent|paid|sent|received|\bdr\.?|\bcr\.?)\s+(?:by|for|with|of|to|from)?\s*'
     '$currencyTokenPattern?\\s*$amountPattern',
   );
 
@@ -67,10 +67,12 @@ class SmsParser implements MessageParser {
 
   static final _debitWords = RegExp(
     r'\b(debited|debit|spent|paid|sent|withdrawn|withdrawal|purchase|purchased|charged|deducted|'
-    r'transferred to|txn of|transaction of|was used for|dr\b)',
+    r'auto[- ]?debited|mandate executed|emi deducted|bill paid|used at|used for|'
+    r'transferred to|txn of|transaction of|was used for|upi/dr/|dr\b)',
   );
   static final _creditWords = RegExp(
-    r'\b(credited|credit(?! card)|received|deposited|refund(ed)?|reversed|reversal|cashback|cr\b)',
+    r'\b(credited|credit(?! card| limit)|received|deposited|refund(ed)?|reversed|reversal|cashback|'
+    r'added to your|transferred from|remitted|salary credited|interest credited|upi/cr/|cr\b)',
   );
 
   static final _acct = RegExp(
@@ -83,7 +85,8 @@ class SmsParser implements MessageParser {
     r'(?:upi\s*(?:ref(?:erence)?|txn|transaction)?\s*(?:no\.?|id|#)?|ref(?:erence)?\s*(?:no\.?|number|id|#)?|'
     r'rrn|utr\s*(?:no\.?)?|txn\s*(?:id|no\.?)|imps\s*(?:ref)?\s*(?:no\.?)?|mob\s*bk\s*ref\s*no\.?|by\s+mb)\s*[:\-.]?\s*([a-z0-9]{10,22})\b',
   );
-  static final _upiPath = RegExp(r'upi/(?:p2[ma]|cr|dr)/(\d{9,16})/([^/\n]+)', caseSensitive: false);
+  // "UPI/DR/123456789012/NAME/…" and the dashed "UPI-DR/123456789012/NAME. Bal …" form.
+  static final _upiPath = RegExp(r'upi[/-](?:p2[ma]|cr|dr)/(\d{9,16})/([^/\n]+?)(?=/|\n|\.\s|$)', caseSensitive: false);
   static final _bare12 = RegExp(r'(?<![\d*x])(\d{12})(?!\d)');
 
   static final _vpa = RegExp(r'\b([a-z0-9][a-z0-9.\-_]{1,63}@[a-z][a-z0-9]{1,30})\b', caseSensitive: false);
@@ -97,12 +100,16 @@ class SmsParser implements MessageParser {
       r'\bto\b\s*:?\s*(?:vpa\s+)?(.{2,50}?)(?=\s+(?:on|via|ref|upi|using|from|for|dt|date|avl|txn|at|umrn)\b|[,(\n]|\.(?=\s|$)|$)',
       caseSensitive: false,
     ),
-    RegExp(r'\bat\s+(.{2,40}?)(?=\s+(?:on|via|ref|using|txn|avl|for)\b|[,(\n]|\.(?=\s|$)|$)', caseSensitive: false),
+    RegExp(r'\bat\s+(.{2,40}?)(?=\s+(?:on|via|ref|using|txn|avl|for|has|have|is|was)\b|[,(\n]|\.(?=\s|$)|$)', caseSensitive: false),
     RegExp(r'\d{2}[-/ ]?\w{3}[-/ ]?\d{2,4}\s+on\s+(.{2,40}?)(?=[.\n]|\s+avl|$)', caseSensitive: false), // ICICI card
     RegExp(r'\btowards\s+(.{2,40}?)(?=[.,\n]|\s+(?:on|ref|upi|umrn)\b|$)', caseSensitive: false),
+    // Axis card: "Card no. XX4321 12-11-26 18:22:11 IST AMAZON IN Avl Limit: …"
+    RegExp(r'\bist\s+(.{2,40}?)(?=\s+(?:avl|available|limit|bal)\b|[.,\n]|$)', caseSensitive: false),
   ];
 
   static final _creditParty = <RegExp>[
+    RegExp(r'\bfvg?\s*[:.]\s*([^,.\n]{2,40})', caseSensitive: false), // Union Bank credit
+    RegExp(r'\btrf from\s+(.{2,40}?)\s+(?:ref|refno|upi|on)', caseSensitive: false),
     RegExp(r'\bfor (?:imps|neft|rtgs)\s*-+\s*([^-\n]{2,40}?)\s*-', caseSensitive: false), // HDFC "For IMPS -NAME-"
     RegExp(
       r'\bfrom\b\s*:?\s*(?:vpa\s+)?(.{2,50}?)(?=\s+(?:on|via|ref|upi|using|to|into|in|dt|date|avl|txn|umrn)\b|[,(\n]|\.(?=\s|$)|$)',
@@ -113,7 +120,7 @@ class SmsParser implements MessageParser {
       caseSensitive: false,
     ),
     // Refunds: "...refunded to your card for transaction dated Sep 06 at SWIGGY".
-    RegExp(r'\bat\s+(.{2,40}?)(?=\s+(?:on|via|ref|using|txn|avl|for)\b|[,(\n]|\.(?=\s|$)|$)', caseSensitive: false),
+    RegExp(r'\bat\s+(.{2,40}?)(?=\s+(?:on|via|ref|using|txn|avl|for|has|have|is|was)\b|[,(\n]|\.(?=\s|$)|$)', caseSensitive: false),
   ];
 
   static final _partyNoise = RegExp(
@@ -131,8 +138,9 @@ class SmsParser implements MessageParser {
     if (sender.isPhoneNumber) return const Ignored('Personal message');
     if (_otp.hasMatch(lower)) return const Ignored('OTP');
 
-    final hasDebitVerb = _debitWords.hasMatch(lower);
-    final hasCreditVerb = _creditWords.hasMatch(lower);
+    final cleanedForDir = _cleanDirectionNoise(lower);
+    final hasDebitVerb = _debitWords.hasMatch(cleanedForDir);
+    final hasCreditVerb = _creditWords.hasMatch(cleanedForDir);
     final hasAmount = _currencyAmount.hasMatch(lower) || _verbAmount.hasMatch(lower) || _amountCode.hasMatch(lower);
     final looksFinancial = hasAmount && (hasDebitVerb || hasCreditVerb);
 
@@ -250,19 +258,58 @@ class SmsParser implements MessageParser {
         RegExp(r'(bal(ance)?|limit)\b').hasMatch(before.split(RegExp(r'[.;]')).last);
   }
 
+  /// Strips tokens that look like direction words (`Cr`, `Dr`, `credit`, `debit`)
+  /// when they actually belong to a card type, balance sign ("Avl Bal Rs 500 Cr"),
+  /// or a doctor title ("Dr. Sharma").
+  static String _cleanDirectionNoise(String l) {
+    return l
+        .replaceAll(RegExp(r'credit card|debit card|credit limit|cr\.? card|dr\.? card|card ending'), ' ')
+        .replaceAll(RegExp(r'if not (done|you)[^.]*'), ' ')
+        // Balance sign suffixes/prefixes: "Avl Bal Rs. 12,000.00 Cr", "Bal: 500 Cr.", "Cr Bal"
+        .replaceAll(
+          RegExp(
+            r'\b(?:avl|avail|available|clear|closing|current|total|net|updated|cl|eff)?\.?\s*bal(?:ance)?\b[^.;\n]{0,35}?\b(?:cr|dr)\b\.?',
+          ),
+          ' bal ',
+        )
+        .replaceAll(RegExp(r'\b(?:cr|dr)\.?\s+bal(?:ance)?\b'), ' bal ')
+        // Doctor title before a name: "to Dr. Sharma", "from Dr Ramesh", "at Dr. Lal Pathlabs"
+        .replaceAll(RegExp(r'\b(to|from|at|by|for|fvg?)\s+dr\.?\s+[a-z]{2,}'), r'$1 ')
+        .replaceAll(RegExp(r'upi/(?:p2[ma]|cr|dr)/\d+/dr\.?\s+[a-z]{2,}'), 'upi/txn');
+  }
+
   static TxnDirection? _direction(String l) {
-    // Remove phrases that contain direction words but aren't directions.
-    final cleaned = l
-        .replaceAll(RegExp(r'credit card|debit card|credit limit|cr\.? card|card ending'), ' ')
-        .replaceAll(RegExp(r'if not (done|you)[^.]*'), ' ');
+    final cleaned = _cleanDirectionNoise(l);
+
+    // 1. Refunds and reversals are always money back (credit).
+    if (RegExp(r'\b(refund(ed)?|reversed|reversal|cashback)\b').hasMatch(cleaned)) {
+      return TxnDirection.credit;
+    }
+
+    // 2. Explicit UPI rail path: UPI/DR/... is debit, UPI/CR/... is credit.
+    if (RegExp(r'\bupi/dr/').hasMatch(l)) return TxnDirection.debit;
+    if (RegExp(r'\bupi/cr/').hasMatch(l)) return TxnDirection.credit;
+
+    // 3. Explicit own-account phrasing beats word order when a message mentions
+    // both sides (e.g. "Rs.500 debited from Payer and credited to your A/c XX1234"
+    // or "Beneficiary A/c credited with Rs.500 debited from your A/c XX1234").
+    final ownCredit = RegExp(
+      r'\b(credited|deposited|received|added|cr)\s+(?:to|in|into)\s+(?:your\s+)?(?:a/?c|acct|account)\b|'
+      r'\byour\s+(?:a/?c|acct|account)\b[^.;\n]{0,30}?\b(?:is|has been)\s+(?:credited|cr)\b',
+    ).hasMatch(cleaned);
+    final ownDebit = RegExp(
+      r'\b(debited|deducted|withdrawn|sent|paid|dr)\s+from\s+(?:your\s+)?(?:a/?c|acct|account)\b|'
+      r'\byour\s+(?:a/?c|acct|account|card)\b[^.;\n]{0,30}?\b(?:is|has been|was)\s+(?:debited|dr|used|charged)\b|'
+      r';\s*[^.;\n]{2,40}?\s+credited\b', // ICICI debit format: "Acct XX123 debited ...; MERCHANT credited"
+    ).hasMatch(cleaned);
+    if (ownCredit && !ownDebit) return TxnDirection.credit;
+    if (ownDebit && !ownCredit) return TxnDirection.debit;
+
     final d = _debitWords.firstMatch(cleaned);
     final c = _creditWords.firstMatch(cleaned);
     if (d == null && c == null) return null;
     if (d == null) return TxnDirection.credit;
     if (c == null) return TxnDirection.debit;
-    // Both present: e.g. "debited from A and credited to B" — the earliest wins,
-    // except a refund/reversal which is always a credit to us.
-    if (RegExp(r'\b(refund(ed)?|reversed|reversal)\b').hasMatch(cleaned)) return TxnDirection.credit;
     return d.start <= c.start ? TxnDirection.debit : TxnDirection.credit;
   }
 

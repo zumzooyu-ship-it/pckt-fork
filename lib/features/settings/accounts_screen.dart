@@ -1,3 +1,4 @@
+import 'package:go_router/go_router.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -51,7 +52,11 @@ class AccountsScreen extends ConsumerWidget {
                         crossAxisAlignment: CrossAxisAlignment.end,
                         children: [
                           Text(
-                            a.balanceMinor == null ? 'Set balance' : money(a.balanceMinor!, currency: a.currency),
+                            a.balanceMinor == null
+                                ? 'Set balance'
+                                : ref.watch(balancesVisibleProvider)
+                                ? money(a.balanceMinor!, currency: a.currency)
+                                : hiddenAmount,
                             style: context.text.labelLarge?.copyWith(
                               fontWeight: FontWeight.w700,
                               color: a.balanceMinor == null ? Palette.violet : null,
@@ -77,7 +82,7 @@ class AccountsScreen extends ConsumerWidget {
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => showAccountEditor(context),
         icon: const Icon(PhosphorIconsBold.plus),
-        label: const Text('Cash account'),
+        label: const Text('Add account'),
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 4, 16, 100),
@@ -217,6 +222,17 @@ class _AccountEditorState extends ConsumerState<_AccountEditor> {
               builder: (_, _) =>
                   FilledButton(onPressed: _name.text.trim().isEmpty ? null : _save, child: const Text('Save')),
             ),
+            if (a != null) ...[
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: () {
+                  Navigator.pop(context);
+                  context.go('/activity?account=${a.id}');
+                },
+                icon: const Icon(PhosphorIconsRegular.listBullets, size: 18),
+                label: const Text('View transactions for this account'),
+              ),
+            ],
           ],
         ),
       ),

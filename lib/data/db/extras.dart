@@ -259,6 +259,17 @@ extension DbExtras on AppDatabase {
     }
   }
 
+  /// The (first active) Cash account, created on first use, so "paid in cash"
+  /// is always one explicit choice in the account list.
+  Future<int> ensureCashAccount() async {
+    final existing = await (select(accounts)
+          ..where((a) => a.kind.equalsValue(AccountKind.cash) & a.archived.equals(false))
+          ..limit(1))
+        .getSingleOrNull();
+    if (existing != null) return existing.id;
+    return addAccount(name: 'Cash', kind: AccountKind.cash, color: 0xFF3DDC97);
+  }
+
   // =============================================================== bills
 
   Stream<List<Bill>> watchBills() => (select(bills)
@@ -277,12 +288,33 @@ extension DbExtras on AppDatabase {
   Future<void> setBillActive(int id, bool on) =>
       (update(bills)..where((b) => b.id.equals(id))).write(BillsCompanion(active: Value(on)));
 
-  /// Marks the current cycle paid: moves [Bill.nextDue] on one period (a
-  /// one-off bill is switched off), and optionally records the expense.
-  Future<void> markBillPaid(Bill b, {bool recordExpense = false, DateTime? paidOn}) => transaction(() async {
-    final paid = paidOn ?? DateTime.now();
-    if (recordExpense && b.amountMinor > 0) {
-      await addManual(
+  /// Marks a cycle paid. Pass [transactionId] to link a real bank transaction
+  /// (any amount: the bill's own amount is only a reference), or leave it out
+  /// to just record a payment date (optionally adding the expense itself).
+  /// With [advance] the due date moves on one period; history back-fills for
+  /// earlier months pass `advance: false` and the [cycleDue] they settle.
+  Future<void> markBillPaid(
+    Bill b, {
+    bool recordExpense = false,
+    DateTime? paidOn,
+    int? transactionId,
+    DateTime? cycleDue,
+    bool advance = true,
+  }) => transaction(() async {
+    var paid = paidOn ?? DateTime.now();
+    var amount = 0;
+    var txnId = transactionId;
+    if (txnId != null) {
+      final already = await (select(billPayments)..where((p) => p.transactionId.equals(txnId!))).getSingleOrNull();
+      if (already != null) return;
+      final t = await (select(transactions)..where((x) => x.id.equals(txnId!))).getSingleOrNull();
+      if (t == null) return;
+      paid = t.occurredAt;
+      amount = t.currency == b.currency
+          ? t.amountMinor
+          : (t.convertedCurrency == b.currency ? (t.convertedMinor ?? 0) : 0);
+    } else if (recordExpense && b.amountMinor > 0) {
+      txnId = await addManual(
         amountMinor: b.amountMinor,
         currency: b.currency,
         direction: TxnDirection.debit,
@@ -292,14 +324,100 @@ extension DbExtras on AppDatabase {
         accountId: b.accountId,
         note: b.isSubscription ? 'Subscription' : 'Bill',
       );
+      amount = b.amountMinor;
     }
-    await (update(bills)..where((x) => x.id.equals(b.id))).write(
-      BillsCompanion(
-        lastPaidAt: Value(paid),
-        nextDue: Value(advanceDue(b.nextDue, b.frequency)),
-        active: Value(b.frequency != 'once'),
+    await into(billPayments).insert(
+      BillPaymentsCompanion.insert(
+        billId: b.id,
+        transactionId: Value(txnId),
+        cycleDue: dateOnly(cycleDue ?? b.nextDue),
+        paidAt: paid,
+        amountMinor: Value(amount),
       ),
     );
+    final newer = b.lastPaidAt == null || paid.isAfter(b.lastPaidAt!);
+    await (update(bills)..where((x) => x.id.equals(b.id))).write(
+      BillsCompanion(
+        lastPaidAt: newer ? Value(paid) : const Value.absent(),
+        nextDue: advance ? Value(advanceDue(b.nextDue, b.frequency)) : const Value.absent(),
+        active: advance ? Value(b.frequency != 'once') : const Value.absent(),
+      ),
+    );
+  });
+
+  Stream<List<BillPayment>> watchBillPayments(int billId) => (select(billPayments)
+        ..where((p) => p.billId.equals(billId))
+        ..orderBy([(p) => OrderingTerm.desc(p.paidAt)]))
+      .watch();
+
+  Stream<List<BillPayment>> watchAllBillPayments() => select(billPayments).watch();
+
+  /// Removes a recorded payment. If it was the latest cycle the due date
+  /// goes back one period, so the bill shows as due again.
+  Future<void> removeBillPayment(BillPayment p) => transaction(() async {
+    await (delete(billPayments)..where((x) => x.id.equals(p.id))).go();
+    final b = await (select(bills)..where((x) => x.id.equals(p.billId))).getSingleOrNull();
+    if (b == null) return;
+    if (b.frequency != 'once' && dateOnly(advanceDue(p.cycleDue, b.frequency)) == dateOnly(b.nextDue)) {
+      await (update(bills)..where((x) => x.id.equals(b.id))).write(BillsCompanion(nextDue: Value(dateOnly(p.cycleDue))));
+    } else if (b.frequency == 'once' && !b.active) {
+      await (update(bills)..where((x) => x.id.equals(b.id))).write(const BillsCompanion(active: Value(true)));
+    }
+    final rest = await (select(billPayments)..where((x) => x.billId.equals(b.id))..orderBy([(x) => OrderingTerm.desc(x.paidAt)])..limit(1)).getSingleOrNull();
+    await (update(bills)..where((x) => x.id.equals(b.id))).write(BillsCompanion(lastPaidAt: Value(rest?.paidAt)));
+  });
+
+  /// Adds a bill found in the messages together with the payments already made.
+  Future<int> addDetectedBill({
+    required String name,
+    required String frequency,
+    required int amountMinor,
+    required String currency,
+    required bool isSubscription,
+    required DateTime nextDue,
+    required int? categoryId,
+    required int? accountId,
+    required List<Transaction> payments,
+  }) => transaction(() async {
+    final sorted = [...payments]..sort((a, b) => a.occurredAt.compareTo(b.occurredAt));
+    final linkedIds = sorted.isEmpty
+        ? const <int>{}
+        : {
+            for (final p in await (select(
+              billPayments,
+            )..where((p) => p.transactionId.isIn([for (final t in sorted) t.id]))).get())
+              if (p.transactionId != null) p.transactionId!,
+          };
+    final unlinked = sorted.where((t) => !linkedIds.contains(t.id)).toList();
+    final id = await into(bills).insert(
+      BillsCompanion.insert(
+        name: name,
+        nextDue: dateOnly(nextDue),
+        amountMinor: Value(amountMinor),
+        currency: Value(currency),
+        frequency: Value(frequency),
+        isSubscription: Value(isSubscription),
+        categoryId: Value(categoryId),
+        accountId: Value(accountId),
+        startedOn: Value(sorted.isEmpty ? null : dateOnly(sorted.first.occurredAt)),
+        lastPaidAt: Value(unlinked.isEmpty ? null : unlinked.last.occurredAt),
+      ),
+    );
+    for (final t in unlinked) {
+      final paidMinor = t.currency == currency
+          ? t.amountMinor
+          : (t.convertedCurrency == currency ? (t.convertedMinor ?? 0) : 0);
+      await into(billPayments).insert(
+        BillPaymentsCompanion.insert(
+          billId: id,
+          transactionId: Value(t.id),
+          cycleDue: dateOnly(t.occurredAt),
+          paidAt: t.occurredAt,
+          amountMinor: Value(paidMinor),
+        ),
+      );
+    }
+    return id;
   });
 
   /// Skips the current cycle without paying.

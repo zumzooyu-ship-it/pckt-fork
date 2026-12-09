@@ -11,10 +11,20 @@ import '../stats.dart';
 /// Gradient summary card: month spend as the hero number, income/net pills,
 /// and a daily-spend bar strip (single series — the title names it).
 class HeroCard extends StatelessWidget {
-  const HeroCard({super.key, required this.stats, required this.month});
+  const HeroCard({
+    super.key,
+    required this.stats,
+    required this.month,
+    this.previousSpent,
+    this.onIncomeTap,
+    this.onSpendsTap,
+  });
 
   final MonthStats stats;
   final DateTime month;
+  final int? previousSpent;
+  final VoidCallback? onIncomeTap;
+  final VoidCallback? onSpendsTap;
 
   @override
   Widget build(BuildContext context) {
@@ -22,6 +32,10 @@ class HeroCard extends StatelessWidget {
     final isCurrent = month.year == now.year && month.month == now.month;
     final daysElapsed = isCurrent ? now.day : stats.daily.length;
     final perDay = daysElapsed == 0 ? 0 : stats.spent ~/ daysElapsed;
+    final prevMonth = DateTime(month.year, month.month - 1);
+    final int? deltaPct = previousSpent != null && previousSpent! > 0 && stats.spent > 0
+        ? (((stats.spent - previousSpent!) / previousSpent!) * 100).round()
+        : null;
 
     return Container(
       decoration: BoxDecoration(
@@ -60,9 +74,25 @@ class HeroCard extends StatelessWidget {
             spacing: 8,
             runSpacing: 8,
             children: [
-              _Pill(icon: PhosphorIconsBold.arrowDownLeft, label: 'In ${money(stats.income)}', tint: Palette.mint),
+              _Pill(
+                icon: PhosphorIconsBold.arrowDownLeft,
+                label: 'In ${money(stats.income)}',
+                tint: Palette.mint,
+                onTap: onIncomeTap,
+              ),
               _Pill(icon: PhosphorIconsBold.calendarBlank, label: '${money(perDay)}/day', tint: Colors.white),
-              _Pill(icon: PhosphorIconsBold.receipt, label: '${stats.count} spends', tint: Colors.white),
+              _Pill(
+                icon: PhosphorIconsBold.receipt,
+                label: '${stats.count} spends',
+                tint: Colors.white,
+                onTap: onSpendsTap,
+              ),
+              if (deltaPct != null)
+                _Pill(
+                  icon: deltaPct > 0 ? PhosphorIconsBold.arrowUpRight : PhosphorIconsBold.arrowDownLeft,
+                  label: '${deltaPct > 0 ? '+' : ''}$deltaPct% vs ${monthShort(prevMonth)}',
+                  tint: deltaPct > 0 ? Palette.coral : Palette.mint,
+                ),
             ],
           ),
           const SizedBox(height: 18),
@@ -77,27 +107,35 @@ class HeroCard extends StatelessWidget {
 }
 
 class _Pill extends StatelessWidget {
-  const _Pill({required this.icon, required this.label, required this.tint});
+  const _Pill({required this.icon, required this.label, required this.tint, this.onTap});
   final IconData icon;
   final String label;
   final Color tint;
+  final VoidCallback? onTap;
 
   @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-    decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.12), borderRadius: BorderRadius.circular(10)),
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(icon, size: 14, color: tint),
-        const SizedBox(width: 6),
-        Text(
-          label,
-          style: context.text.labelMedium?.copyWith(color: Colors.white, fontWeight: FontWeight.w600),
-        ),
-      ],
-    ),
-  );
+  Widget build(BuildContext context) {
+    final box = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.12), borderRadius: BorderRadius.circular(10)),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 14, color: tint),
+          const SizedBox(width: 6),
+          Text(
+            label,
+            style: context.text.labelMedium?.copyWith(color: Colors.white, fontWeight: FontWeight.w600),
+          ),
+        ],
+      ),
+    );
+    if (onTap == null) return box;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(borderRadius: BorderRadius.circular(10), onTap: onTap, child: box),
+    );
+  }
 }
 
 class _DailyBars extends StatelessWidget {
@@ -121,7 +159,7 @@ class _DailyBars extends StatelessWidget {
             getTooltipColor: (_) => Colors.black.withValues(alpha: 0.8),
             tooltipBorderRadius: BorderRadius.circular(8),
             getTooltipItem: (group, _, rod, _) => BarTooltipItem(
-              'Day ${group.x + 1}\n${money(rod.toY.round())}',
+              'Day ${group.x + 1}\n${money(daily[group.x])}',
               const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 12),
             ),
           ),

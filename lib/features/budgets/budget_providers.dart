@@ -27,7 +27,7 @@ final budgetProgressProvider = Provider<AsyncValue<List<BudgetProgress>>>((ref) 
   return AsyncValue.data(budgetProgress(budgets: b, txns: t, categories: c, month: month, now: DateTime.now()));
 });
 
-final notificationsProvider = Provider((ref) => LocalNotifications());
+final notificationsProvider = Provider<LocalNotifications>((ref) => ref.watch(txnNotificationsProvider));
 
 abstract final class BudgetPrefKeys {
   static const alertsEnabled = 'budget.alertsEnabled';

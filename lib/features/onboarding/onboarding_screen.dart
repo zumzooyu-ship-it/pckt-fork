@@ -17,7 +17,7 @@ class OnboardingScreen extends ConsumerStatefulWidget {
 }
 
 class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
-  var _months = 6;
+  var _months = -1;
   var _busy = false;
 
   Future<void> _connect() async {
@@ -38,65 +38,88 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
     final supported = ref.read(smsSourceProvider).isSupported;
     return Scaffold(
       body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(24, 24, 24, 16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Spacer(),
-              const _Hero(),
-              const SizedBox(height: 36),
-              Text('Your money,\ntracked for you.', style: context.text.displaySmall?.copyWith(height: 1.05)),
-              const SizedBox(height: 14),
-              Text(
-                'Pckt reads bank, card & UPI alerts, sorts every payment into categories, '
-                'and never counts the same payment twice. Built India-first; works with 30+ currencies.',
-                style: context.text.bodyLarge?.copyWith(color: context.colors.onSurfaceVariant, height: 1.4),
-              ),
-              const SizedBox(height: 24),
-              const _Point(
-                icon: PhosphorIconsFill.shieldCheck,
-                text: 'Parsed on-device — messages never leave your phone',
-              ),
-              const _Point(icon: PhosphorIconsFill.gitMerge, text: 'Smart dedup across SMS and email'),
-              const _Point(icon: PhosphorIconsFill.sparkle, text: 'Bring your own AI for insights (coming soon)'),
-              const Spacer(),
-              const _CurrencyRow(),
-              const SizedBox(height: 12),
-              if (supported) ...[
-                Text(
-                  'Import history',
-                  style: context.text.labelLarge?.copyWith(color: context.colors.onSurfaceVariant),
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  children: [
-                    for (final m in const [1, 3, 6, 12])
-                      ChoiceChip(
-                        label: Text(m == 12 ? '1 year' : '$m mo'),
-                        selected: _months == m,
-                        onSelected: (_) => setState(() => _months = m),
+        child: LayoutBuilder(
+          builder: (context, constraints) => SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(24, 24, 24, 16),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: (constraints.maxHeight - 40).clamp(0, double.infinity)),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const SizedBox(height: 8),
+                      const _Hero(),
+                      const SizedBox(height: 32),
+                      Text('Your money,\ntracked for you.', style: context.text.displaySmall?.copyWith(height: 1.05)),
+                      const SizedBox(height: 14),
+                      Text(
+                        'Pckt reads bank, card & UPI alerts, sorts every payment into categories, '
+                        'and never counts the same payment twice. Built India-first; works with 30+ currencies.',
+                        style: context.text.bodyLarge?.copyWith(color: context.colors.onSurfaceVariant, height: 1.4),
                       ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                FilledButton.icon(
-                  onPressed: _busy ? null : _connect,
-                  icon: _busy
-                      ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                      : const Icon(PhosphorIconsBold.chatText),
-                  label: Text(_busy ? 'Reading your messages…' : 'Connect SMS'),
-                ),
-              ],
-              const SizedBox(height: 4),
-              Center(
-                child: TextButton(
-                  onPressed: _busy ? null : () => ref.read(onboardedProvider.notifier).complete(),
-                  child: Text(supported ? 'Skip for now' : 'Get started'),
-                ),
+                      const SizedBox(height: 24),
+                      const _Point(
+                        icon: PhosphorIconsFill.shieldCheck,
+                        text: 'Parsed on-device — messages never leave your phone',
+                      ),
+                      const _Point(icon: PhosphorIconsFill.gitMerge, text: 'Smart dedup across SMS and email'),
+                      const _Point(icon: PhosphorIconsFill.sparkle, text: 'Bring your own AI for insights'),
+                    ],
+                  ),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const SizedBox(height: 16),
+                      const _CurrencyRow(),
+                      const SizedBox(height: 12),
+                      if (supported) ...[
+                        Text(
+                          'Past SMS import (you can scan any period manually later)',
+                          style: context.text.labelLarge?.copyWith(color: context.colors.onSurfaceVariant),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            for (final m in const [-1, 1, 3, 6, 12])
+                              ChoiceChip(
+                                label: Text(
+                                  m < 0
+                                      ? 'From now on'
+                                      : m == 12
+                                      ? '1 year'
+                                      : '$m mo',
+                                ),
+                                selected: _months == m,
+                                onSelected: (_) => setState(() => _months = m),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 16),
+                        FilledButton.icon(
+                          onPressed: _busy ? null : _connect,
+                          icon: _busy
+                              ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                              : const Icon(PhosphorIconsBold.chatText),
+                          label: Text(_busy ? 'Setting up SMS…' : 'Connect SMS'),
+                        ),
+                      ],
+                      const SizedBox(height: 4),
+                      Center(
+                        child: TextButton(
+                          onPressed: _busy ? null : () => ref.read(onboardedProvider.notifier).complete(),
+                          child: Text(supported ? 'Skip for now' : 'Get started'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       ),

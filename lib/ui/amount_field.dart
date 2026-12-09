@@ -40,6 +40,12 @@ class AmountInputFormatter extends TextInputFormatter {
 
   @override
   TextEditingValue formatEditUpdate(TextEditingValue oldValue, TextEditingValue newValue) {
+    final selEnd = newValue.selection.end < 0 ? newValue.text.length : newValue.selection.end.clamp(0, newValue.text.length);
+    var sigBefore = 0;
+    for (var i = 0; i < selEnd; i++) {
+      final ch = newValue.text.codeUnitAt(i);
+      if ((ch >= 48 && ch <= 57) || ch == 46) sigBefore++;
+    }
     final raw = newValue.text.replaceAll(RegExp(r'[^0-9.]'), '');
     if (raw.isEmpty) return const TextEditingValue();
     final digits = currencyDigits(currency);
@@ -47,13 +53,21 @@ class AmountInputFormatter extends TextInputFormatter {
     var whole = dot < 0 ? raw : raw.substring(0, dot);
     var frac = dot < 0 || digits == 0 ? null : raw.substring(dot + 1).replaceAll('.', '');
     if (frac != null && frac.length > digits) frac = frac.substring(0, digits);
-    whole = whole.replaceFirst(RegExp(r'^0+(?=\d)'), '');
+    final leadingZeros = RegExp(r'^0+(?=\d)').firstMatch(whole)?.group(0)?.length ?? 0;
+    whole = whole.substring(leadingZeros);
     if (whole.length > 13) return oldValue; // ₹99,999 crore / ¥9 trillion is plenty
+    final addedLeadingZero = whole.isEmpty && frac != null ? 1 : 0;
     final grouped = whole.isEmpty ? '0' : _group(currency).format(int.parse(whole));
     final text = frac == null ? grouped : '$grouped.$frac';
+    final targetSig = (sigBefore - leadingZeros + addedLeadingZero).clamp(0, text.length);
+    var offset = 0, seen = 0;
+    while (offset < text.length && seen < targetSig) {
+      if (text[offset] != ',') seen++;
+      offset++;
+    }
     return TextEditingValue(
       text: text,
-      selection: TextSelection.collapsed(offset: text.length),
+      selection: TextSelection.collapsed(offset: offset),
     );
   }
 }

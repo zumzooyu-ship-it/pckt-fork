@@ -1,4 +1,10 @@
+> **v1.0.9 note:** background ingestion lives in `android/.../SmsAlertReceiver.kt`, `SmsBackgroundIngest.kt`,
+> `SmsInbox.kt` and `lib/ingestion/sms/live_sms.dart` (+ `SmsSyncController.pickupLive` in `providers.dart`).
+> Build with `./build_apk.sh` or the GitHub workflow. See CHANGES.md for the audit.
+
 # Pckt fork — hand-off / progress log
+
+> **v1.0.3 and v1.0.4 changes are described in [CHANGES.md](CHANGES.md)** (v1.0.4 = schema v6: `bill_payments`, `bills.started_on`; regenerate drift code with `dart run build_runner build -d`; the committed `database.g.dart` is already regenerated). Note that the CI workflow no longer unpacks an embedded tarball.
 
 This folder is a full copy of **github.com/zumzooyu-ship-it/pckt-fork** (a Flutter/Android app) with new
 features added on top. It is a git repo: the first commit is the untouched upstream code, every later commit is

@@ -9,6 +9,7 @@ import '../../core/theme/palette.dart';
 import '../../data/db/database.dart';
 import '../../providers.dart';
 import '../../ui/widgets.dart';
+import '../activity/transaction_sheet.dart';
 import '../templates/templates_screen.dart';
 
 /// Shows how each SMS / email was handled — the main tool for spotting parser gaps.
@@ -23,6 +24,14 @@ class MessagesScreen extends ConsumerStatefulWidget {
 
 class _MessagesScreenState extends ConsumerState<MessagesScreen> {
   var _status = ParseStatus.ignored;
+  final _searchCtrl = TextEditingController();
+  var _query = '';
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -31,8 +40,29 @@ class _MessagesScreenState extends ConsumerState<MessagesScreen> {
       appBar: AppBar(title: Text(widget.source == SourceKind.email ? 'Email log' : 'SMS log')),
       body: Column(
         children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+            child: TextField(
+              controller: _searchCtrl,
+              onChanged: (v) => setState(() => _query = v.trim().toLowerCase()),
+              decoration: InputDecoration(
+                hintText: 'Search sender, text, Dr/Cr, amount…',
+                prefixIcon: const Icon(PhosphorIconsRegular.magnifyingGlass),
+                suffixIcon: _query.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: 'Clear search',
+                        onPressed: () {
+                          _searchCtrl.clear();
+                          setState(() => _query = '');
+                        },
+                        icon: const Icon(Icons.close, size: 18),
+                      ),
+              ),
+            ),
+          ),
           SizedBox(
-            height: 56,
+            height: 52,
             child: ListView(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
@@ -58,14 +88,23 @@ class _MessagesScreenState extends ConsumerState<MessagesScreen> {
             child: StreamBuilder(
               stream: db.watchRawMessages(widget.source, {_status}),
               builder: (context, snap) {
-                final list = snap.data ?? const <RawMessage>[];
+                final raw = snap.data ?? const <RawMessage>[];
+                final list = _query.isEmpty
+                    ? raw
+                    : [
+                        for (final m in raw)
+                          if (m.sender.toLowerCase().contains(_query) ||
+                              m.body.toLowerCase().contains(_query) ||
+                              (m.ignoreReason?.toLowerCase().contains(_query) ?? false))
+                            m,
+                      ];
                 if (list.isEmpty) {
                   return EmptyState(
                     icon: widget.source == SourceKind.email
                         ? PhosphorIconsFill.envelopeSimple
                         : PhosphorIconsFill.chatText,
                     title: 'Nothing here',
-                    message: 'No messages in this bucket.',
+                    message: _query.isNotEmpty ? 'No messages match your search.' : 'No messages in this bucket.',
                   );
                 }
                 return ListView.separated(
@@ -83,12 +122,12 @@ class _MessagesScreenState extends ConsumerState<MessagesScreen> {
   }
 }
 
-class _MessageCard extends StatelessWidget {
+class _MessageCard extends ConsumerWidget {
   const _MessageCard({required this.message});
   final RawMessage message;
 
   @override
-  Widget build(BuildContext context) => AppCard(
+  Widget build(BuildContext context, WidgetRef ref) => AppCard(
     padding: const EdgeInsets.all(14),
     onTap: () {
       Clipboard.setData(ClipboardData(text: '${message.sender}\n${message.body}'));
@@ -121,13 +160,36 @@ class _MessageCard extends StatelessWidget {
                 style: context.text.labelSmall?.copyWith(color: context.colors.onSurfaceVariant),
               ),
             ),
-            if (message.parseStatus == ParseStatus.ignored || message.parseStatus == ParseStatus.pendingLlm)
-              if (message.ignoreReason != 'Deleted by user')
-                TextButton.icon(
-                  onPressed: () => openTemplateEditor(context, message: message),
-                  icon: const Icon(PhosphorIconsRegular.magicWand, size: 16),
-                  label: const Text('Teach Pckt'),
-                ),
+            if (message.transactionId != null)
+              TextButton.icon(
+                style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                onPressed: () => showTransactionSheet(context, message.transactionId!),
+                icon: const Icon(PhosphorIconsBold.receipt, size: 16),
+                label: const Text('View txn'),
+              ),
+            if (message.ignoreReason == 'Deleted by user')
+              TextButton.icon(
+                style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                onPressed: () async {
+                  final ok = await ref.read(ingestionProvider).restoreMessage(message);
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(ok ? 'Transaction restored' : 'Could not parse automatically — tap Teach Pckt'),
+                      ),
+                    );
+                  }
+                },
+                icon: const Icon(PhosphorIconsRegular.arrowUUpLeft, size: 16),
+                label: const Text('Restore'),
+              ),
+            if (message.source == SourceKind.sms || message.source == SourceKind.email)
+              TextButton.icon(
+                style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                onPressed: () => openTemplateEditor(context, message: message),
+                icon: const Icon(PhosphorIconsRegular.magicWand, size: 16),
+                label: const Text('Teach Pckt'),
+              ),
           ],
         ),
       ],

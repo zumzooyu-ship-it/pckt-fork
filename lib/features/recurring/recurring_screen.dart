@@ -4,18 +4,24 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/format.dart';
 import '../../core/theme/icons.dart';
 import '../../core/theme/palette.dart';
+import '../../data/db/database.dart';
+import '../../data/db/extras.dart';
 import '../../providers.dart';
+import '../../providers_extra.dart';
 import '../../ui/widgets.dart';
-import '../activity/transaction_sheet.dart';
+import '../bills/bill_detail_screen.dart';
+import '../bills/bill_detection.dart' show sameBillName;
+import '../insights/drilldown_sheet.dart';
 import 'recurring_detector.dart';
 
-/// Recurring payments detected over the last 12 months.
+/// Recurring payments detected over the last 18 months.
 final recurringProvider = StreamProvider<List<RecurringPayment>>((ref) {
+  ref.watch(homeCurrencyProvider);
   final now = DateTime.now();
   final today = DateTime(now.year, now.month, now.day);
   return ref
       .watch(databaseProvider)
-      .watchTxns(from: DateTime(today.year - 1, today.month, today.day), to: today.add(const Duration(days: 1)))
+      .watchTxns(from: DateTime(today.year, today.month - 18, today.day), to: today.add(const Duration(days: 1)))
       .map((txns) => detectRecurring(txns, today: today));
 });
 
@@ -32,6 +38,7 @@ class RecurringScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final found = ref.watch(recurringProvider);
+    final bills = ref.watch(billsProvider).value ?? const <Bill>[];
     return Scaffold(
       appBar: AppBar(title: const Text('Recurring')),
       body: found.when(
@@ -57,7 +64,7 @@ class RecurringScreen extends ConsumerWidget {
               for (final r in list)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 10),
-                  child: _RecurringTile(payment: r, today: today),
+                  child: _RecurringTile(payment: r, today: today, bills: bills),
                 ),
             ],
           );
@@ -108,18 +115,28 @@ class _TotalCard extends StatelessWidget {
   );
 }
 
-class _RecurringTile extends StatelessWidget {
-  const _RecurringTile({required this.payment, required this.today});
+class _RecurringTile extends ConsumerWidget {
+  const _RecurringTile({required this.payment, required this.today, required this.bills});
   final RecurringPayment payment;
   final DateTime today;
+  final List<Bill> bills;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final r = payment;
     final overdue = r.isOverdue(today);
+    final tracked = bills.where((b) => sameBillName(b.name, r.name)).firstOrNull;
+
     return AppCard(
       padding: const EdgeInsets.all(16),
-      onTap: r.payments.isEmpty ? null : () => showTransactionSheet(context, r.payments.last.txn.id),
+      onTap: r.payments.isEmpty
+          ? null
+          : () => showTxnDrilldown(
+                context,
+                title: r.name,
+                subtitle: '${cadenceLabel(r.cadence)} · ${r.count} payments',
+                txns: r.payments,
+              ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -159,16 +176,69 @@ class _RecurringTile extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
+          Row(
             children: [
-              InfoPill(icon: PhosphorIconsBold.checkCircle, label: 'Last paid ${dayLabel(r.last)}'),
-              InfoPill(
-                icon: PhosphorIconsBold.calendarBlank,
-                label: overdue ? 'Expected ${dayLabel(r.next)}' : 'Next ${_nextLabel(r.next)}',
-                color: overdue ? Palette.amber : Palette.violet,
+              Expanded(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    InfoPill(icon: PhosphorIconsBold.checkCircle, label: 'Last paid ${dayLabel(r.last)}'),
+                    InfoPill(
+                      icon: PhosphorIconsBold.calendarBlank,
+                      label: overdue ? 'Expected ${dayLabel(r.next)}' : 'Next ${_nextLabel(r.next)}',
+                      color: overdue ? Palette.amber : Palette.violet,
+                    ),
+                  ],
+                ),
               ),
+              const SizedBox(width: 8),
+              if (tracked != null)
+                TextButton.icon(
+                  style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                  onPressed: () => Navigator.of(
+                    context,
+                  ).push(MaterialPageRoute<void>(builder: (_) => BillDetailScreen(billId: tracked.id))),
+                  icon: const Icon(PhosphorIconsBold.check, size: 15),
+                  label: const Text('In bills'),
+                )
+              else
+                FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                  onPressed: () async {
+                    final db = ref.read(databaseProvider);
+                    final lastTxn = r.payments.lastOrNull?.txn;
+                    final billId = await db.addDetectedBill(
+                      name: r.name,
+                      frequency: r.cadence,
+                      amountMinor: r.typicalMinor,
+                      currency: Currencies.home,
+                      isSubscription: true,
+                      nextDue: r.next,
+                      categoryId: r.category?.id ?? lastTxn?.categoryId,
+                      accountId: lastTxn?.accountId,
+                      payments: [for (final p in r.payments) p.txn],
+                    );
+                    if (ref.read(billRemindersEnabledProvider)) {
+                      await ref.read(billNotificationsProvider).requestPermission();
+                    }
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text('Added "${r.name}" to Bills & subscriptions with ${r.payments.length} past payments'),
+                          action: SnackBarAction(
+                            label: 'View',
+                            onPressed: () => Navigator.of(
+                              context,
+                            ).push(MaterialPageRoute<void>(builder: (_) => BillDetailScreen(billId: billId))),
+                          ),
+                        ),
+                      );
+                    }
+                  },
+                  icon: const Icon(PhosphorIconsBold.plus, size: 15),
+                  label: const Text('Track in bills'),
+                ),
             ],
           ),
         ],

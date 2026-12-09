@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'app.dart';
 import 'ingestion/share/share_intake.dart';
+import 'ingestion/sms/live_sms.dart';
 import 'llm/on_device/on_device_client.dart';
 import 'providers.dart';
 
@@ -29,6 +30,12 @@ Future<void> main() async {
     debugPrint('On-device AI init failed: $e');
   }));
 }
+
+/// Entry point of the headless engine SmsAlertReceiver starts when a bank SMS
+/// arrives while the app is closed: it adds the transaction and posts the
+/// "Expense added" notification (see ingestion/sms/live_sms.dart).
+@pragma('vm:entry-point')
+Future<void> smsBackgroundMain() => runSmsBackground();
 
 /// Registers the LiteRT-LM engine for on-device Gemma. A failure only
 /// disables on-device AI; it must never stop the app from starting.

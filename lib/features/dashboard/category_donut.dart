@@ -2,6 +2,7 @@ import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/format.dart';
+import '../../core/theme/icons.dart';
 import '../../core/theme/palette.dart';
 import '../../ui/widgets.dart';
 import '../stats.dart';
@@ -9,8 +10,32 @@ import '../stats.dart';
 /// Top categories as a donut + full legend. Five slices max; the rest fold
 /// into a neutral "Everything else" so we never invent extra hues.
 class CategoryDonutCard extends StatefulWidget {
-  const CategoryDonutCard({super.key, required this.stats});
+  const CategoryDonutCard({
+    super.key,
+    required this.stats,
+    this.onTapCategory,
+    this.onOpen,
+    this.fullLegend = false,
+    this.categories,
+    this.totalMinor,
+    this.centerLabel = 'Total spent',
+  });
   final MonthStats stats;
+
+  /// Tapping the chart itself (Insights opens the full breakdown with period filters).
+  final VoidCallback? onOpen;
+
+  /// Called when a category row is tapped (Insights drill-down).
+  final ValueChanged<CategoryTotal>? onTapCategory;
+
+  /// List every category in the legend instead of folding the tail into
+  /// "Everything else" (the donut itself still shows five slices).
+  final bool fullLegend;
+
+  /// Optional override list/total (e.g. Income categories).
+  final List<CategoryTotal>? categories;
+  final int? totalMinor;
+  final String centerLabel;
 
   @override
   State<CategoryDonutCard> createState() => _CategoryDonutCardState();
@@ -21,17 +46,25 @@ class _CategoryDonutCardState extends State<CategoryDonutCard> {
 
   @override
   Widget build(BuildContext context) {
-    final total = widget.stats.spent;
-    final top = widget.stats.categories.take(5).toList();
-    final rest = widget.stats.categories.skip(5).fold<int>(0, (s, c) => s + c.amount);
+    final list = widget.categories ?? widget.stats.categories;
+    final total = widget.totalMinor ?? widget.stats.spent;
+    final top = list.take(5).toList();
+    final rest = list.skip(5).fold<int>(0, (s, c) => s + c.amount);
     final slices = [
       for (final c in top)
         (c.category?.name ?? 'Uncategorised', c.amount, Color(c.category?.color ?? Palette.neutral.toARGB32()), c),
       if (rest > 0) ('Everything else', rest, Palette.neutral, null),
     ];
+    final legend = widget.fullLegend
+        ? [
+            for (final c in list)
+              (c.category?.name ?? 'Uncategorised', c.amount, Color(c.category?.color ?? Palette.neutral.toARGB32()), c),
+          ]
+        : slices;
     final focus = _touched != null && _touched! < slices.length ? slices[_touched!] : null;
 
     return AppCard(
+      onTap: widget.onOpen,
       child: Column(
         children: [
           SizedBox(
@@ -66,7 +99,7 @@ class _CategoryDonutCardState extends State<CategoryDonutCard> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      focus?.$1 ?? 'Total spent',
+                      focus?.$1 ?? widget.centerLabel,
                       style: context.text.labelMedium?.copyWith(color: context.colors.onSurfaceVariant),
                     ),
                     const SizedBox(height: 2),
@@ -85,13 +118,14 @@ class _CategoryDonutCardState extends State<CategoryDonutCard> {
             ),
           ),
           const SizedBox(height: 16),
-          for (final s in slices)
+          for (final s in legend)
             _LegendRow(
               label: s.$1,
               amount: s.$2,
               share: total == 0 ? 0 : s.$2 / total,
               color: s.$3,
               badge: s.$4 == null ? null : CategoryBadge(category: s.$4!.category, size: 34),
+              onTap: s.$4 == null || widget.onTapCategory == null ? null : () => widget.onTapCategory!(s.$4!),
             ),
         ],
       ),
@@ -100,8 +134,16 @@ class _CategoryDonutCardState extends State<CategoryDonutCard> {
 }
 
 class _LegendRow extends StatelessWidget {
-  const _LegendRow({required this.label, required this.amount, required this.share, required this.color, this.badge});
+  const _LegendRow({
+    required this.label,
+    required this.amount,
+    required this.share,
+    required this.color,
+    this.badge,
+    this.onTap,
+  });
 
+  final VoidCallback? onTap;
   final String label;
   final int amount;
   final double share;
@@ -109,7 +151,10 @@ class _LegendRow extends StatelessWidget {
   final Widget? badge;
 
   @override
-  Widget build(BuildContext context) => Padding(
+  Widget build(BuildContext context) => InkWell(
+    borderRadius: BorderRadius.circular(12),
+    onTap: onTap,
+    child: Padding(
     padding: const EdgeInsets.symmetric(vertical: 6),
     child: Row(
       children: [
@@ -166,7 +211,12 @@ class _LegendRow extends StatelessWidget {
             ],
           ),
         ),
+        if (onTap != null) ...[
+          const SizedBox(width: 6),
+          Icon(PhosphorIconsBold.caretRight, size: 14, color: context.colors.onSurfaceVariant),
+        ],
       ],
+    ),
     ),
   );
 }

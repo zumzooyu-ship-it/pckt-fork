@@ -60,13 +60,16 @@ abstract final class PhosphorIconsFill {
 }
 
 abstract final class PhosphorIconsRegular {
+  static const arrowsClockwise = IconData(0xe094, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const archive = IconData(0xe00c, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
+  static const arrowUUpLeft = IconData(0xe08a, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const arrowsLeftRight = IconData(0xe0a0, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const bank = IconData(0xe0b4, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const bellRinging = IconData(0xe5e8, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const calendarBlank = IconData(0xe10a, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const chartPie = IconData(0xe158, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const chatText = IconData(0xe17a, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
+  static const checkCircle = IconData(0xe184, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const clipboardText = IconData(0xe198, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const clock = IconData(0xe19a, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const clockCounterClockwise = IconData(0xe1a0, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
@@ -74,6 +77,7 @@ abstract final class PhosphorIconsRegular {
   static const cpu = IconData(0xe610, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const deviceMobile = IconData(0xe1e0, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const downloadSimple = IconData(0xe20c, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
+  static const eye = IconData(0xe220, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const eyeSlash = IconData(0xe224, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const fileCsv = IconData(0xeb1c, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
   static const fingerprint = IconData(0xe23e, fontFamily: 'PhosphorRegular', fontPackage: 'phosphor_flutter');
@@ -102,13 +106,16 @@ abstract final class PhosphorIconsRegular {
 }
 
 abstract final class PhosphorIconsBold {
+  static const bellRinging = IconData(0xe5e8, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const arrowDownLeft = IconData(0xe040, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const arrowUpRight = IconData(0xe092, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const arrowsClockwise = IconData(0xe094, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
+  static const arrowsDownUp = IconData(0xe098, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const arrowsLeftRight = IconData(0xe0a0, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const at = IconData(0xe0ac, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const bank = IconData(0xe0b4, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const calendarBlank = IconData(0xe10a, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
+  static const caretDown = IconData(0xe136, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const caretLeft = IconData(0xe138, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const caretRight = IconData(0xe13a, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const chartPieSlice = IconData(0xe15a, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
@@ -132,6 +139,7 @@ abstract final class PhosphorIconsBold {
   static const listBullets = IconData(0xe2f2, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const listMagnifyingGlass = IconData(0xebe0, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const lockSimple = IconData(0xe308, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
+  static const magicWand = IconData(0xe6b6, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const magnifyingGlass = IconData(0xe30c, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const memory = IconData(0xe9c4, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');
   static const minusCircle = IconData(0xe32c, fontFamily: 'PhosphorBold', fontPackage: 'phosphor_flutter');

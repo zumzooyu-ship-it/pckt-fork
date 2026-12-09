@@ -418,12 +418,15 @@ DatabaseConnection openAppDatabase({SecretStore? secrets, Future<String> Functio
       final key = plan.key;
       return NativeDatabase.createBackgroundConnection(
         File(path),
-        setup: key == null
-            ? null
-            : (db) {
-                db.execute('PRAGMA key = ${rawKeyLiteral(key)}');
-                db.select('SELECT count(*) FROM sqlite_master');
-              },
+        setup: (db) {
+          if (key != null) {
+            db.execute('PRAGMA key = ${rawKeyLiteral(key)}');
+            db.select('SELECT count(*) FROM sqlite_master');
+          }
+          // The background SMS engine (app closed) and the app can briefly hold
+          // the file at the same time: wait for the lock instead of failing.
+          db.execute('PRAGMA busy_timeout = 5000');
+        },
       );
     }),
   );

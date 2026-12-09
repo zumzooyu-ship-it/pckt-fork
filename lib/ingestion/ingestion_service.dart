@@ -6,13 +6,30 @@ import '../data/db/extras.dart';
 import 'categorizer.dart';
 import 'dedup/dedup_engine.dart';
 import 'parser/email_senders.dart';
+import 'parser/senders.dart';
 import 'parser/parsed_txn.dart';
 import 'parser/balance_parser.dart';
 import 'parser/sms_parser.dart';
 import 'templates/template_engine.dart';
 
+/// One newly detected transaction ready for user review before importing.
+class ScanPreviewItem {
+  const ScanPreviewItem({
+    required this.input,
+    required this.txn,
+    this.willMerge = false,
+  });
+
+  final RawInput input;
+  final ParsedTxn txn;
+  final bool willMerge;
+}
+
 class IngestReport {
   int seen = 0, added = 0, merged = 0, flagged = 0, ignored = 0, unparsed = 0;
+
+  /// Ids of the transactions created by this run (not the merged ones).
+  final List<int> addedIds = [];
 
   @override
   String toString() => 'seen $seen · added $added · merged $merged · review $flagged · ignored $ignored';
@@ -26,6 +43,7 @@ class IngestionService {
     this.homeCurrency = 'INR',
     Map<SourceKind, MessageParser> parsers = const {},
     this.dedup = const DedupEngine(),
+    this.onAdded,
   }) : parsers = {SourceKind.sms: SmsParser(home: homeCurrency), ...parsers};
 
   final AppDatabase db;
@@ -38,6 +56,10 @@ class IngestionService {
   /// rules, which also read most plain-text bank alert emails.
   final Map<SourceKind, MessageParser> parsers;
   final DedupEngine dedup;
+
+  /// Called once after [ingest] with the ids of the transactions it added —
+  /// used to notify the user. Errors in it never affect ingestion.
+  final Future<void> Function(List<int> ids)? onAdded;
 
   MessageParser _parserFor(SourceKind s) => parsers[s] ?? parsers[SourceKind.sms]!;
 
@@ -69,6 +91,108 @@ class IngestionService {
     return _parserFor(input.source).parse(input);
   }
 
+  /// Applies [template] directly to a single [RawMessage] — including one that
+  /// was already parsed (e.g. if the built-in parser got Debit/Credit wrong)
+  /// or one the user previously deleted.
+  Future<bool> applyTemplateToMessage(RawMessage m, ParserTemplate template) async {
+    await _loadTemplates();
+    final input = RawInput(
+      source: m.source,
+      externalId: m.externalId,
+      sender: m.sender,
+      body: m.body,
+      receivedAt: m.receivedAt,
+    );
+    final parsed = TemplateEngine.tryParse(template, input, home: homeCurrency);
+    if (parsed == null) return false;
+    final txn = parsed.txn;
+    final accounts = await db.allAccounts();
+    await _captureTemplateBalance(input, accounts);
+
+    if (m.transactionId != null) {
+      final existing = await db.txnById(m.transactionId!);
+      if (existing != null) {
+        final account = await _resolveAccount(txn, m.body, accounts);
+        final currency = txn.currency ?? homeCurrency;
+        final converted = txn.convertedMinor != null && txn.convertedCurrency != null && txn.convertedCurrency != currency
+            ? (txn.convertedMinor!, txn.convertedCurrency!)
+            : null;
+        final dirChanged = existing.direction != txn.direction;
+        final becameTransfer = !existing.isTransfer && txn.transferHint;
+        if (dirChanged || becameTransfer) {
+          final links = await (db.select(db.txnLinks)
+                ..where((l) => l.paymentId.equals(existing.id) | l.receivedId.equals(existing.id)))
+              .get();
+          if (links.isNotEmpty) {
+            await (db.delete(db.txnLinks)
+                  ..where((l) => l.paymentId.equals(existing.id) | l.receivedId.equals(existing.id)))
+                .go();
+            for (final l in links) {
+              await db.recomputeLinked(l.paymentId);
+              await db.recomputeLinked(l.receivedId);
+            }
+          }
+        }
+        int? newCat;
+        bool updateCat = false;
+        if (dirChanged || existing.isTransfer != txn.transferHint || !existing.categoryLocked) {
+          final categorizer = Categorizer(await db.allCategories(), await db.allMerchantRules());
+          newCat = categorizer.categorize(txn, m.body);
+          updateCat = true;
+        }
+        await (db.update(db.transactions)..where((x) => x.id.equals(existing.id))).write(
+          TransactionsCompanion(
+            amountMinor: Value(txn.amountMinor),
+            currency: Value(currency),
+            convertedMinor: Value(converted?.$1),
+            convertedCurrency: Value(converted?.$2),
+            direction: Value(txn.direction),
+            merchant: txn.merchant != null ? Value(txn.merchant) : const Value.absent(),
+            accountId: account != null ? Value(account.id) : const Value.absent(),
+            accountHint: txn.accountHint != null ? Value(txn.accountHint) : const Value.absent(),
+            mode: Value(txn.mode),
+            reference: txn.reference != null ? Value(txn.reference) : const Value.absent(),
+            status: const Value(TxnStatus.confirmed),
+            isTransfer: Value(txn.transferHint),
+            categoryId: updateCat ? Value(newCat) : const Value.absent(),
+            categoryLocked: txn.transferHint
+                ? const Value(true)
+                : (dirChanged ? const Value(false) : const Value.absent()),
+          ),
+        );
+        await db.syncBillPaymentsForTxn(existing.id);
+        _templateHits[template.id] = (_templateHits[template.id] ?? 0) + 1;
+        await _flushTemplateHits();
+        return true;
+      }
+    }
+
+    await applyParsed(m, txn);
+    _templateHits[template.id] = (_templateHits[template.id] ?? 0) + 1;
+    await _flushTemplateHits();
+    return true;
+  }
+
+  /// Restores a message from the SMS/email log that was previously deleted
+  /// or skipped, running it through templates and the built-in parser.
+  Future<bool> restoreMessage(RawMessage m) async {
+    await _loadTemplates();
+    final input = RawInput(
+      source: m.source,
+      externalId: m.externalId,
+      sender: m.sender,
+      body: m.body,
+      receivedAt: m.receivedAt,
+    );
+    if (_parse(input) case Parsed(:final txn)) {
+      await applyParsed(m, txn);
+      await _captureBalance(input, await db.allAccounts());
+      await _flushTemplateHits();
+      return true;
+    }
+    return false;
+  }
+
   /// Applies every enabled template (or just [only]) to messages that were
   /// skipped or unreadable, turning matches into transactions. Returns how
   /// many became (or merged into) transactions.
@@ -95,6 +219,7 @@ class IngestionService {
       for (final t in _templates) {
         if (TemplateEngine.tryParse(t, input, home: homeCurrency) case final Parsed p?) {
           await applyParsed(m, p.txn);
+          await _captureTemplateBalance(input, await db.allAccounts());
           _templateHits[t.id] = (_templateHits[t.id] ?? 0) + 1;
           n++;
           break;
@@ -110,6 +235,7 @@ class IngestionService {
   /// Notes the balance a message states against the account it names.
   /// Only accounts the message identifies (last digits) are touched.
   Future<void> _captureBalance(RawInput input, List<Account> accounts) async {
+    await _captureTemplateBalance(input, accounts);
     final b = BalanceParser.parse(input, home: homeCurrency);
     if (b == null || b.accountHint == null) return;
     final account = await _accountFor(
@@ -129,9 +255,40 @@ class IngestionService {
     await db.applyBalance(account.id, b.minor, input.receivedAt);
   }
 
+  /// The optional "Acc Bal" label of a user template: the balance it reads
+  /// is stored against the account the template (or message) names.
+  Future<void> _captureTemplateBalance(RawInput input, List<Account> accounts) async {
+    for (final t in _templates) {
+      if (!TemplateEngine.senderMatches(t.senderPattern, input.sender)) continue;
+      final spec = TemplateSpec.decode(t.specJson);
+      if (spec == null || (spec.balance == null && !(spec.isRegex && spec.regex!.contains('?<balance>')))) continue;
+      final r = TemplateEngine.read(t.specJson, input.body, currency: homeCurrency);
+      final minor = r?.balanceMinor;
+      if (r == null || minor == null) continue;
+      final hint = r.account ?? BalanceParser.parse(input, home: homeCurrency)?.accountHint;
+      if (hint == null) continue;
+      final account = await _accountFor(
+        ParsedTxn(
+          amountMinor: 0,
+          direction: TxnDirection.debit,
+          occurredAt: input.receivedAt,
+          mode: PaymentMode.other,
+          confidence: 1,
+          accountHint: hint,
+          institution: Senders.parse(input.sender).institution,
+        ),
+        input.body,
+        accounts,
+      );
+      if (account != null) await db.applyBalance(account.id, minor, input.receivedAt);
+      return;
+    }
+  }
+
   /// Re-reads stored SMS/email for balances (oldest first, so the newest
   /// message wins). Used once after upgrading, and by "Refresh balances".
   Future<int> backfillBalances() async {
+    await _loadTemplates();
     final rows = await (db.select(db.rawMessages)..orderBy([(m) => OrderingTerm(expression: m.receivedAt)])).get();
     final accounts = await db.allAccounts();
     var n = 0;
@@ -145,6 +302,36 @@ class IngestionService {
       if (accounts.length >= before) n++;
     }
     return n;
+  }
+
+  /// Dry-run parse of [inputs]: returns only new, un-imported messages that
+  /// parse into transactions, without writing anything to the database.
+  Future<List<ScanPreviewItem>> preview(List<RawInput> inputs) async {
+    if (inputs.isEmpty) return const [];
+    await _loadTemplates();
+    final known = <SourceKind, Set<String>>{};
+    for (final s in inputs.map((i) => i.source).toSet()) {
+      known[s] = await db.knownExternalIds(s);
+    }
+    final fresh = inputs.where((i) => !known[i.source]!.contains(i.externalId)).toList()
+      ..sort((a, b) => b.receivedAt.compareTo(a.receivedAt));
+    final out = <ScanPreviewItem>[];
+    for (final input in fresh) {
+      try {
+        if (_parse(input) case Parsed(:final txn)) {
+          final currency = txn.currency ?? homeCurrency;
+          final converted = txn.convertedMinor != null && txn.convertedCurrency != null && txn.convertedCurrency != currency
+              ? (txn.convertedMinor!, txn.convertedCurrency!)
+              : null;
+          final sourceKey = DedupEngine.sourceKey(input.source, input.sender);
+          final match = dedup.best(txn, sourceKey, await _candidates(txn, currency, converted));
+          final willMerge = match != null && match.score >= DedupEngine.autoMerge;
+          out.add(ScanPreviewItem(input: input, txn: txn, willMerge: willMerge));
+        }
+      } catch (_) {}
+    }
+    _templateHits.clear();
+    return out;
   }
 
   Future<IngestReport> ingest(List<RawInput> inputs) async {
@@ -169,11 +356,22 @@ class IngestionService {
       final chunk = fresh.sublist(i, (i + 200).clamp(0, fresh.length));
       await db.transaction(() async {
         for (final input in chunk) {
-          await _ingestOne(input, categorizer, accounts, report);
+          try {
+            await _ingestOne(input, categorizer, accounts, report);
+          } catch (_) {
+            // Never let a single malformed message abort an entire chunk.
+          }
         }
       });
     }
     await _flushTemplateHits();
+    if (report.addedIds.isNotEmpty && onAdded != null) {
+      try {
+        await onAdded!(List.of(report.addedIds));
+      } catch (_) {
+        // Notifications are best-effort.
+      }
+    }
     return report;
   }
 
@@ -351,8 +549,9 @@ class IngestionService {
             duplicateOfId: Value(possibleDup ? match.candidate.id : null),
           ),
         );
+    report.addedIds.add(id);
     await writeRaw(ParseStatus.parsed, txnId: id);
-    if (account != null && !txn.transferHint) {
+    if (account != null) {
       await _detectSelfTransfer(id, txn, currency, account.id, categorizer.transferId);
     }
   }
@@ -365,13 +564,14 @@ class IngestionService {
       direction: t.direction,
       at: t.occurredAt,
     );
+    final acctLast4 = {for (final a in await db.allAccounts()) a.id: a.last4};
     return [
       for (final r in rows)
         DedupCandidate(
           id: r.id,
           occurredAt: r.occurredAt,
           reference: r.reference,
-          accountHint: r.accountHint,
+          accountHint: r.accountHint ?? (r.accountId == null ? null : acctLast4[r.accountId!]),
           merchant: r.merchant,
           counterparty: r.counterparty,
           sourceKeys: {for (final m in await db.sourcesOf(r.id)) DedupEngine.sourceKey(m.source, m.sender)},
@@ -401,8 +601,6 @@ class IngestionService {
         EmailSenders.isMerchant(sender);
     final merchant = betterMerchant || existing.merchant == null ? t.merchant : existing.merchant;
     final recategorize = betterMerchant && !existing.categoryLocked && !existing.isTransfer;
-    // A rupee-only alert matched a foreign spend (or the other way round):
-    // the second source tells us what it cost at home.
     final conversion = existing.convertedMinor != null
         ? null
         : currency != existing.currency
@@ -435,7 +633,6 @@ class IngestionService {
             : const Value.absent(),
         counterparty: existing.counterparty == null ? Value(t.counterparty) : const Value.absent(),
         accountHint: existing.accountHint == null ? Value(t.accountHint) : const Value.absent(),
-        // A second independent source confirming the payment is good evidence.
         status: existing.duplicateOfId == null ? const Value(TxnStatus.confirmed) : const Value.absent(),
       ),
     );
@@ -473,8 +670,6 @@ class IngestionService {
     return created;
   }
 
-  /// Debit from one own account + equal credit into another within an hour
-  /// ⇒ both legs are a self-transfer and shouldn't count as spend/income.
   Future<void> _detectSelfTransfer(int id, ParsedTxn t, String currency, int accountId, int? transferCategory) async {
     final opposite = t.direction == TxnDirection.debit ? TxnDirection.credit : TxnDirection.debit;
     final legs = await db.candidatesFor(
@@ -482,14 +677,20 @@ class IngestionService {
       currency: currency,
       direction: opposite,
       at: t.occurredAt,
-      window: const Duration(hours: 1),
+      window: const Duration(minutes: 90),
     );
-    final other = legs.where((l) => l.accountId != null && l.accountId != accountId && !l.isTransfer).firstOrNull;
+    final others =
+        legs.where((l) => l.id != id && l.accountId != null && l.accountId != accountId && l.transferPairId == null).toList()
+          ..sort(
+            (a, b) => a.occurredAt.difference(t.occurredAt).abs().compareTo(b.occurredAt.difference(t.occurredAt).abs()),
+          );
+    final other = others.firstOrNull;
     if (other == null) return;
     await (db.update(db.transactions)..where((x) => x.id.isIn([id, other.id]))).write(
       TransactionsCompanion(
         isTransfer: const Value(true),
         categoryId: transferCategory == null ? const Value.absent() : Value(transferCategory),
+        categoryLocked: const Value(true),
       ),
     );
     await db.pairTransfer(id, other.id);

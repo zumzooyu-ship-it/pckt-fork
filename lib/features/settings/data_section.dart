@@ -11,7 +11,9 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../core/theme/icons.dart';
 import '../../core/theme/palette.dart';
+import '../../data/backup/csv_import.dart';
 import '../../data/backup/data_export.dart';
+import '../../core/format.dart';
 import '../../providers.dart';
 
 final dataExportProvider = Provider((ref) => DataExport(ref.watch(databaseProvider)));
@@ -30,8 +32,14 @@ class DataExportTiles extends ConsumerWidget {
         onTap: () => _run(context, () async {
           final csv = await ref.read(dataExportProvider).transactionsCsv();
           if (!context.mounted) return;
-          await _deliver(context, 'pckt-transactions-${_stamp()}.csv', utf8.encode(csv), 'text/csv');
+          await deliverFile(context, 'pckt-transactions-${fileStamp()}.csv', utf8.encode(csv), 'text/csv');
         }),
+      ),
+      ListTile(
+        leading: const Icon(PhosphorIconsRegular.downloadSimple),
+        title: const Text('Import transactions (CSV)'),
+        subtitle: const Text('From Pckt, Axio, a bank statement or a spreadsheet'),
+        onTap: () => _run(context, () => _importCsv(context, ref)),
       ),
       ListTile(
         leading: const Icon(PhosphorIconsRegular.archive),
@@ -40,7 +48,7 @@ class DataExportTiles extends ConsumerWidget {
         onTap: () => _run(context, () async {
           final json = await ref.read(dataExportProvider).backupJson();
           if (!context.mounted) return;
-          await _deliver(context, 'pckt-backup-${_stamp()}.json', utf8.encode(json), 'application/json');
+          await deliverFile(context, 'pckt-backup-${fileStamp()}.json', utf8.encode(json), 'application/json');
         }),
       ),
       ListTile(
@@ -53,7 +61,7 @@ class DataExportTiles extends ConsumerWidget {
   );
 }
 
-String _stamp() => DateFormat('yyyyMMdd-HHmm').format(DateTime.now());
+String fileStamp() => DateFormat('yyyyMMdd-HHmm').format(DateTime.now());
 
 Future<void> _run(BuildContext context, Future<void> Function() job) async {
   final messenger = ScaffoldMessenger.of(context);
@@ -67,7 +75,7 @@ Future<void> _run(BuildContext context, Future<void> Function() job) async {
 }
 
 /// Lets the user pick between the share sheet and saving to a folder.
-Future<void> _deliver(BuildContext context, String name, List<int> bytes, String mime) async {
+Future<void> deliverFile(BuildContext context, String name, List<int> bytes, String mime) async {
   final choice = await showModalBottomSheet<String>(
     context: context,
     builder: (c) => SafeArea(
@@ -139,5 +147,51 @@ Future<void> _restore(BuildContext context, WidgetRef ref) async {
   if (ok != true || !context.mounted) return;
   final messenger = ScaffoldMessenger.of(context);
   final restored = await export.restore(json);
+  final prefs = ref.read(prefsProvider);
+  await prefs.setInt(PrefKeys.smsLastSync, DateTime.now().millisecondsSinceEpoch);
+  await prefs.remove(PrefKeys.smsPendingRealtime);
   messenger.showSnackBar(SnackBar(content: Text('Restored ${restored.transactions} transactions')));
+}
+
+Future<void> _importCsv(BuildContext context, WidgetRef ref) async {
+  final picked = await FilePicker.pickFile(dialogTitle: 'Choose a CSV file');
+  if (picked == null || !context.mounted) return;
+  final text = utf8.decode(await picked.readAsBytes(), allowMalformed: true);
+  final plan = CsvImporter.parse(text, home: Currencies.home);
+  if (!context.mounted) return;
+  final first = plan.rows.map((r) => r.at).reduce((a, b) => a.isBefore(b) ? a : b);
+  final last = plan.rows.map((r) => r.at).reduce((a, b) => a.isAfter(b) ? a : b);
+  final f = DateFormat('d MMM y');
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (c) => AlertDialog(
+      title: const Text('Import transactions?'),
+      content: Text(
+        '${plan.rows.length} transactions from ${f.format(first)} to ${f.format(last)}.\n'
+        'Format: ${plan.format}.\n\n'
+        'Entries already in Pckt are skipped, so importing a file twice is safe. Accounts and categories '
+        'that do not exist yet are created. Your existing data is kept.'
+        '${plan.warnings.isEmpty ? '' : '\n\n${plan.warnings.join('\n')}'}',
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
+        FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Import')),
+      ],
+    ),
+  );
+  if (ok != true || !context.mounted) return;
+  final messenger = ScaffoldMessenger.of(context);
+  final r = await CsvImporter.import(ref.read(databaseProvider), plan.rows, home: Currencies.home);
+  messenger.showSnackBar(
+    SnackBar(
+      duration: const Duration(seconds: 7),
+      content: Text(
+        'Imported ${r.imported} transaction${r.imported == 1 ? '' : 's'}'
+        '${r.duplicates > 0 ? ' · ${r.duplicates} already there' : ''}'
+        '${r.newAccounts > 0 ? ' · ${r.newAccounts} new account${r.newAccounts == 1 ? '' : 's'}' : ''}'
+        '${r.newCategories > 0 ? ' · ${r.newCategories} new categor${r.newCategories == 1 ? 'y' : 'ies'}' : ''}'
+        '${r.pairedTransfers > 0 ? ' · ${r.pairedTransfers} transfer${r.pairedTransfers == 1 ? '' : 's'} paired' : ''}',
+      ),
+    ),
+  );
 }
