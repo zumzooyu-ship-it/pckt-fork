@@ -259,9 +259,10 @@ void main() {
       expect(created.direction, TxnDirection.credit);
       expect(created.merchant, 'ACME');
 
-      // Now flip template to debit and re-apply to the linked raw message.
+      // Now flip template to debit (static override) and re-apply to the linked raw message.
       final debitSpec = TemplateSpec(
         direction: TxnDirection.debit,
+        dynamicDirection: false,
         amount: const TemplateField(before: 'USD ', after: ' Cr'),
         merchant: const TemplateField(before: 'from ', after: ' on'),
       );
@@ -323,7 +324,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text(salary.name), findsWidgets);
 
-      await tester.tap(find.text('Spent'));
+      await tester.tap(find.text('Spent').first);
       await tester.pump(const Duration(milliseconds: 300));
       await tester.tap(find.text('Food & Dining').first);
       await tester.pump(const Duration(milliseconds: 400));

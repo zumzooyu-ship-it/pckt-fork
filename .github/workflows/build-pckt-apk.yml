@@ -116,7 +116,7 @@ jobs:
 
       - name: Unit tests - database backed (live SMS, ingestion; reported, never blocks the APK)
         continue-on-error: true
-        run: flutter test test/live_sms_test.dart test/ingestion_test.dart test/parser_regressions_test.dart test/v110_features_test.dart
+        run: flutter test test/live_sms_test.dart test/ingestion_test.dart test/parser_regressions_test.dart test/money_features_test.dart test/stability_features_test.dart test/transfers_import_db_test.dart test/ui_smoke_test.dart test/v110_features_test.dart
 
       - name: Build release APK
         run: |

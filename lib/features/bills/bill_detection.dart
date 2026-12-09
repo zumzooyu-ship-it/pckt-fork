@@ -50,7 +50,11 @@ bool sameBillName(String a, String b) {
   if (na.length >= 4 && nb.length >= 4 && (na.contains(nb) || nb.contains(na))) return true;
   final ta = na.split(' ').where((t) => t.length >= 3).toSet();
   final tb = nb.split(' ').where((t) => t.length >= 3).toSet();
-  return ta.isNotEmpty && tb.isNotEmpty && (ta.containsAll(tb) || tb.containsAll(ta));
+  if (ta.isEmpty || tb.isEmpty) return false;
+  final shorter = ta.length <= tb.length ? ta : tb;
+  final longer = ta.length <= tb.length ? tb : ta;
+  if (shorter.length == 1 && shorter.single.length < 4) return false;
+  return longer.containsAll(shorter);
 }
 
 final _billWords = RegExp(
